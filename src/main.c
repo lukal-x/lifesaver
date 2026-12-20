@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include "bagit.h"
 #include "inspect.h"
+#include "restore.h"
 #include "snapshot.h"
 #include "ssh.h"
 #include "transfer.h"
@@ -171,9 +172,20 @@ int main(int argc, char **argv)
         struct dest d;
         if(parse_or_report(argv[2], &d) != 0)
             return 2;
+        char err[512];
+        struct remote r;
+        if(remote_open(&d, &r, err, sizeof(err)) != 0) {
+            fprintf(stderr, "lifesaver: %s\n", err);
+            dest_free(&d);
+            return 1;
+        }
+        int rc = restore_snapshot(&r, d.path, argv[3], argv[4],
+                                  err, sizeof(err));
+        if(rc != 0)
+            fprintf(stderr, "lifesaver: %s\n", err);
+        remote_close(&r);
         dest_free(&d);
-        fprintf(stderr, "lifesaver: restore not implemented yet\n");
-        return 1;
+        return rc == 0 ? 0 : 1;
     }
     if(strcmp(argv[1], "verify") == 0) {
         if(argc != 4)
