@@ -270,7 +270,7 @@ int snapshot_remove_tree(LIBSSH2_SFTP *sftp, const char *path,
     return 0;
 }
 
-static int looks_like_snapshot(const char *name)
+int snapshot_name_is_valid(const char *name)
 {
     if(strlen(name) < 10)
         return 0;
@@ -315,7 +315,7 @@ int snapshot_find_previous(LIBSSH2_SFTP *sftp, const char *base_path,
             continue;
         if(current_name && strcmp(name, current_name) == 0)
             continue;
-        if(!looks_like_snapshot(name))
+        if(!snapshot_name_is_valid(name))
             continue;
         if((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
            !LIBSSH2_SFTP_S_ISDIR(attrs.permissions))

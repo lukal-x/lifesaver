@@ -5,6 +5,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "bagit.h"
+#include "inspect.h"
 #include "snapshot.h"
 #include "ssh.h"
 #include "transfer.h"
@@ -15,6 +16,7 @@ static int usage(void)
             "usage:\n"
             "  lifesaver backup  <dir> <user@host:path>   take a snapshot\n"
             "  lifesaver restore <user@host:path> <snapshot> <dir>\n"
+            "  lifesaver list    <user@host:path> [snapshot]\n"
             "  lifesaver verify  <user@host:path> <snapshot>\n");
     return 2;
 }
@@ -134,6 +136,31 @@ int main(int argc, char **argv)
         free(bag_path);
         free(tmp_path);
         free(prev_path);
+        remote_close(&r);
+        dest_free(&d);
+        return rc == 0 ? 0 : 1;
+    }
+    if(strcmp(argv[1], "list") == 0) {
+        if(argc != 3 && argc != 4)
+            return usage();
+        struct dest d;
+        if(parse_or_report(argv[2], &d) != 0)
+            return 2;
+        char err[512];
+        struct remote r;
+        if(remote_open(&d, &r, err, sizeof(err)) != 0) {
+            fprintf(stderr, "lifesaver: %s\n", err);
+            dest_free(&d);
+            return 1;
+        }
+        int rc;
+        if(argc == 3)
+            rc = snapshots_print(&r, d.path, stdout, err, sizeof(err));
+        else
+            rc = snapshot_files_print(&r, d.path, argv[3], stdout,
+                                      err, sizeof(err));
+        if(rc != 0)
+            fprintf(stderr, "lifesaver: %s\n", err);
         remote_close(&r);
         dest_free(&d);
         return rc == 0 ? 0 : 1;
