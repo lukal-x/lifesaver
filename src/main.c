@@ -6,6 +6,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include "bagit.h"
 #include "archive.h"
 #include "cleanup.h"
@@ -59,6 +60,57 @@ static int parse_keep_value(const char *s, unsigned long *out)
     if(!end || *end)
         return -1;
     *out = v;
+    return 0;
+}
+
+static struct job *job_find(struct config *cfg, const char *name)
+{
+    for(size_t i = 0; i < cfg->job_count; i++)
+        if(cfg->jobs[i].name && strcmp(cfg->jobs[i].name, name) == 0)
+            return &cfg->jobs[i];
+    return NULL;
+}
+
+static int job_find_cfg(const char *config_path, const char *name,
+                        struct config *cfg, struct job **job)
+{
+    char cerr[256];
+    *job = NULL;
+    if(config_load(config_path, cfg, cerr, sizeof(cerr)) != 0)
+        return -1;
+    *job = job_find(cfg, name);
+    if(!*job) {
+        fprintf(stderr, "lifesaver: unknown job: %s\n", name);
+        config_free(cfg);
+        memset(cfg, 0, sizeof(*cfg));
+        return -1;
+    }
+    return 0;
+}
+
+static int resolve_dest_spec(const char *config_path, const char *arg,
+                             char *out, size_t outlen)
+{
+    struct dest tmp;
+    char derr[256];
+    if(dest_parse(arg, &tmp, derr, sizeof(derr)) == 0) {
+        dest_free(&tmp);
+        if(strlen(arg) + 1 > outlen)
+            return -1;
+        strcpy(out, arg);
+        return 0;
+    }
+    struct config cfg;
+    struct job *job = NULL;
+    if(job_find_cfg(config_path, arg, &cfg, &job) != 0)
+        return -1;
+    if(strlen(job->destination) + 1 > outlen) {
+        fprintf(stderr, "lifesaver: destination too long\n");
+        config_free(&cfg);
+        return -1;
+    }
+    strcpy(out, job->destination);
+    config_free(&cfg);
     return 0;
 }
 
@@ -217,8 +269,48 @@ int main(int argc, char **argv)
             else
                 return usage();
         }
-        if(!src_arg || !dest_arg)
+        struct config jcfg;
+        int cfg_loaded = 0;
+        if(src_arg && !dest_arg) {
+            char cerr[256];
+            if(config_load(config_path, &jcfg, cerr, sizeof(cerr)) != 0)
+                return 1;
+            cfg_loaded = 1;
+            struct job *jb = job_find(&jcfg, src_arg);
+            if(!jb) {
+                fprintf(stderr, "lifesaver: unknown job: %s\n", src_arg);
+                config_free(&jcfg);
+                return 1;
+            }
+            src_arg = jb->source;
+            dest_arg = jb->destination;
+            if(jb->archive)
+                archive_mode = 1;
+            if(!bwlimit && jb->bwlimit)
+                bwlimit = jb->bwlimit;
+            if(jb->encrypt)
+                encrypt_flag = 1;
+            for(size_t k = 0; k < jb->encrypt_key_count; k++) {
+                if(n_encrypt_keys >= 64)
+                    return usage();
+                encrypt_keys[n_encrypt_keys++] = jb->encrypt_keys[k];
+            }
+            for(size_t k = 0; k < jb->exclude_count; k++) {
+                if(n_exclude >= 64)
+                    return usage();
+                exclude_list[n_exclude++] = jb->excludes[k];
+            }
+            for(size_t k = 0; k < jb->exclude_from_count; k++) {
+                if(n_exclude_from >= 64)
+                    return usage();
+                exclude_from_list[n_exclude_from++] = jb->exclude_from[k];
+            }
+        }
+        if(!src_arg || !dest_arg) {
+            if(cfg_loaded)
+                config_free(&jcfg);
             return usage();
+        }
         if(bwlimit && !*bwlimit) {
             fprintf(stderr, "lifesaver: invalid --bwlimit value\n");
             return 2;
@@ -226,6 +318,8 @@ int main(int argc, char **argv)
         int want_encrypt = (n_encrypt_keys > 0) || encrypt_flag;
         if(want_encrypt && !archive_mode) {
             fprintf(stderr, "lifesaver: encryption requires --archive\n");
+            if(cfg_loaded)
+                config_free(&jcfg);
             return 2;
         }
         const char *encryption_tag = NULL;
@@ -248,13 +342,18 @@ int main(int argc, char **argv)
             .bwlimit = bwlimit,
         };
         struct dest d;
-        if(parse_or_report(dest_arg, &d) != 0)
+        if(parse_or_report(dest_arg, &d) != 0) {
+            if(cfg_loaded)
+                config_free(&jcfg);
             return 2;
+        }
         char err[512];
         struct remote r;
         if(remote_open(&d, &r, err, sizeof(err)) != 0) {
             fprintf(stderr, "lifesaver: %s\n", err);
             dest_free(&d);
+            if(cfg_loaded)
+                config_free(&jcfg);
             return 1;
         }
         if(dry_run) {
@@ -266,6 +365,8 @@ int main(int argc, char **argv)
                                      : LIFESAVER_ARCHIVE_NAME);
                 remote_close(&r);
                 dest_free(&d);
+                if(cfg_loaded)
+                    config_free(&jcfg);
                 return 0;
             }
             char prev_name[512];
@@ -277,6 +378,8 @@ int main(int argc, char **argv)
                         d.path);
                 remote_close(&r);
                 dest_free(&d);
+                if(cfg_loaded)
+                    config_free(&jcfg);
                 return 1;
             }
             char *prev_path = has_prev > 0
@@ -286,6 +389,8 @@ int main(int argc, char **argv)
                 fprintf(stderr, "lifesaver: out of memory\n");
                 remote_close(&r);
                 dest_free(&d);
+                if(cfg_loaded)
+                    config_free(&jcfg);
                 return 1;
             }
             int rc = transfer_preview(&r, &d, src_arg, d.path, prev_path,
@@ -295,6 +400,8 @@ int main(int argc, char **argv)
             free(prev_path);
             remote_close(&r);
             dest_free(&d);
+            if(cfg_loaded)
+                config_free(&jcfg);
             return rc == 0 ? 0 : 1;
         }
 
@@ -312,6 +419,8 @@ int main(int argc, char **argv)
             free(tmp_path);
             remote_close(&r);
             dest_free(&d);
+            if(cfg_loaded)
+                config_free(&jcfg);
             return 1;
         }
 
@@ -503,13 +612,19 @@ int main(int argc, char **argv)
         free(prev_path);
         remote_close(&r);
         dest_free(&d);
+        if(cfg_loaded)
+            config_free(&jcfg);
         return rc == 0 ? 0 : 1;
     }
     if(strcmp(argv[1], "list") == 0) {
         if(argc != 3 && argc != 4)
             return usage();
+        char dest_spec[4096];
+        if(resolve_dest_spec(config_path, argv[2], dest_spec,
+                             sizeof(dest_spec)) != 0)
+            return 1;
         struct dest d;
-        if(parse_or_report(argv[2], &d) != 0)
+        if(parse_or_report(dest_spec, &d) != 0)
             return 2;
         char err[512];
         struct remote r;
@@ -533,8 +648,12 @@ int main(int argc, char **argv)
     if(strcmp(argv[1], "restore") == 0) {
         if(argc != 5 && argc != 6)
             return usage();
+        char dest_spec[4096];
+        if(resolve_dest_spec(config_path, argv[2], dest_spec,
+                             sizeof(dest_spec)) != 0)
+            return 1;
         struct dest d;
-        if(parse_or_report(argv[2], &d) != 0)
+        if(parse_or_report(dest_spec, &d) != 0)
             return 2;
         char err[512];
         struct remote r;
@@ -557,13 +676,68 @@ int main(int argc, char **argv)
         return rc == 0 ? 0 : 1;
     }
     if(strcmp(argv[1], "diff") == 0) {
-        if(argc != 5)
+        if(argc != 4 && argc != 5)
             return usage();
+        char dest_spec[4096];
+        char source_spec[4096];
+        const char *source_dir = NULL;
+        const char *snap_name = NULL;
+        int snapshot_pair = 0;
+        if(argc == 4) {
+            struct config cfg;
+            struct job *jb = NULL;
+            if(job_find_cfg(config_path, argv[2], &cfg, &jb) != 0)
+                return 1;
+            if(strlen(jb->destination) + 1 > sizeof(dest_spec) ||
+               strlen(jb->source) + 1 > sizeof(source_spec)) {
+                fprintf(stderr, "lifesaver: job path too long\n");
+                config_free(&cfg);
+                return 1;
+            }
+            strcpy(dest_spec, jb->destination);
+            strcpy(source_spec, jb->source);
+            config_free(&cfg);
+            source_dir = source_spec;
+            snap_name = argv[3];
+            snapshot_pair = 0;
+        }
+        else {
+            struct dest tmpd;
+            char derr[256];
+            struct stat dst;
+            if(dest_parse(argv[2], &tmpd, derr, sizeof(derr)) == 0) {
+                dest_free(&tmpd);
+                if(strlen(argv[2]) + 1 > sizeof(dest_spec))
+                    return usage();
+                strcpy(dest_spec, argv[2]);
+                snapshot_pair = 1;
+            }
+            else if(stat(argv[2], &dst) == 0 && S_ISDIR(dst.st_mode)) {
+                if(strlen(argv[3]) + 1 > sizeof(dest_spec))
+                    return usage();
+                strcpy(dest_spec, argv[3]);
+                strcpy(source_spec, argv[2]);
+                source_dir = source_spec;
+                snap_name = argv[4];
+                snapshot_pair = 0;
+            }
+            else {
+                struct config cfg;
+                struct job *jb = NULL;
+                if(job_find_cfg(config_path, argv[2], &cfg, &jb) != 0)
+                    return 1;
+                if(strlen(jb->destination) + 1 > sizeof(dest_spec)) {
+                    fprintf(stderr, "lifesaver: job path too long\n");
+                    config_free(&cfg);
+                    return 1;
+                }
+                strcpy(dest_spec, jb->destination);
+                config_free(&cfg);
+                snapshot_pair = 1;
+            }
+        }
         struct dest d;
-        char derr[512];
-        int dest_first = dest_parse(argv[2], &d, derr,
-                                    sizeof(derr)) == 0;
-        if(!dest_first && parse_or_report(argv[3], &d) != 0)
+        if(parse_or_report(dest_spec, &d) != 0)
             return 2;
         char err[512];
         struct remote r;
@@ -573,11 +747,11 @@ int main(int argc, char **argv)
             return 1;
         }
         int rc;
-        if(dest_first)
+        if(snapshot_pair)
             rc = diff_snapshots(&r, d.path, argv[3], argv[4],
                                 stdout, err, sizeof(err));
         else
-            rc = diff_source_snapshot(&r, d.path, argv[4], argv[2],
+            rc = diff_source_snapshot(&r, d.path, snap_name, source_dir,
                                       stdout, err, sizeof(err));
         if(rc != 0)
             fprintf(stderr, "lifesaver: %s\n", err);
@@ -631,12 +805,51 @@ int main(int argc, char **argv)
         }
         if(!dest_arg || (keep_set && strategy_set))
             return usage();
+        char dest_spec[4096];
+        char strategy_buf[1024];
+        struct dest tmpd;
+        char derr[256];
+        if(dest_parse(dest_arg, &tmpd, derr, sizeof(derr)) == 0) {
+            dest_free(&tmpd);
+            if(strlen(dest_arg) + 1 > sizeof(dest_spec))
+                return usage();
+            strcpy(dest_spec, dest_arg);
+        }
+        else {
+            struct config cfg;
+            struct job *jb = NULL;
+            if(job_find_cfg(config_path, dest_arg, &cfg, &jb) != 0)
+                return 1;
+            if(strlen(jb->destination) + 1 > sizeof(dest_spec)) {
+                fprintf(stderr, "lifesaver: destination too long\n");
+                config_free(&cfg);
+                return 1;
+            }
+            strcpy(dest_spec, jb->destination);
+            if(!keep_set && !strategy_set) {
+                if(jb->has_keep) {
+                    keep_set = 1;
+                    keep = jb->keep;
+                }
+                else if(jb->strategy) {
+                    if(strlen(jb->strategy) + 1 > sizeof(strategy_buf)) {
+                        fprintf(stderr, "lifesaver: strategy too long\n");
+                        config_free(&cfg);
+                        return 1;
+                    }
+                    strcpy(strategy_buf, jb->strategy);
+                    strategy = strategy_buf;
+                    strategy_set = 1;
+                }
+            }
+            config_free(&cfg);
+        }
         if(!keep_set && !strategy_set) {
             strategy = "1:1 30:7 365:30";
             strategy_set = 1;
         }
         struct dest d;
-        if(parse_or_report(dest_arg, &d) != 0)
+        if(parse_or_report(dest_spec, &d) != 0)
             return 2;
         char err[512];
         struct remote r;
@@ -661,8 +874,12 @@ int main(int argc, char **argv)
     if(strcmp(argv[1], "verify") == 0) {
         if(argc != 4)
             return usage();
+        char dest_spec[4096];
+        if(resolve_dest_spec(config_path, argv[2], dest_spec,
+                             sizeof(dest_spec)) != 0)
+            return 1;
         struct dest d;
-        if(parse_or_report(argv[2], &d) != 0)
+        if(parse_or_report(dest_spec, &d) != 0)
             return 2;
         char err[512];
         struct remote r;

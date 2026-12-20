@@ -862,4 +862,55 @@ grep -qi 'does not exist' "$ERR" || fail "configtest missing file: $(cat "$ERR")
 
 run_fail -c "$T/bad_noversion.conf" jobs
 
+# --- Commands accept configured job names ---
+printf 'drop tmp\n' > "$T/encsrc/drop.tmp"
+printf 'drop bak\n' > "$T/encsrc/drop.bak"
+run_ok -c "$CFG" backup --dry-run photos
+grep -q '^bwlimit  500 KB/s$' "$OUT" || fail "job backup dry-run bwlimit: $(cat "$OUT")"
+grep -q '^transfer  archive.tar.zst$' "$OUT" || fail "job backup dry-run archive: $(cat "$OUT")"
+[ ! -e "$T/cfgdest" ] || fail "job dry-run created destination"
+
+run_ok -c "$CFG" backup photos
+run_ok -c "$CFG" list photos
+J1=$(cat "$OUT")
+[ -d "$T/cfgdest/$J1/data" ] || fail "job backup snapshot missing"
+run_ok -c "$CFG" list photos "$J1"
+grep -qx 'a.txt' "$OUT" || fail "job list missing a.txt: $(cat "$OUT")"
+if grep -qE 'drop\.tmp|drop\.bak|secret\.key' "$OUT"; then
+    fail "job excludes not applied: $(cat "$OUT")"
+fi
+run_ok -c "$CFG" verify photos "$J1"
+grep -q "snapshot $J1: OK" "$OUT" || fail "job verify failed: $(cat "$OUT")"
+run_ok -c "$CFG" restore photos "$J1" "$T/out/jobrestore"
+[ "$(cat "$T/out/jobrestore/a.txt")" = "secret a" ] || fail "job restore a.txt"
+[ ! -e "$T/out/jobrestore/drop.tmp" ] || fail "job restore included excluded tmp"
+[ ! -e "$T/out/jobrestore/drop.bak" ] || fail "job restore included global excluded bak"
+
+sleep 1
+printf 'secret a2\n' > "$T/encsrc/a.txt"
+run_ok -c "$CFG" backup photos
+run_ok -c "$CFG" list photos
+J2=$(sed -n '1p' "$OUT")
+J1OLD=$(sed -n '2p' "$OUT")
+run_ok -c "$CFG" diff photos "$J1OLD" "$J2"
+grep -q '^changed  archive.tar.zst$' "$OUT" || fail "job diff snapshots: $(cat "$OUT")"
+run_ok -c "$CFG" diff photos "$J2"
+run_ok -c "$CFG" prune photos --dry-run
+[ -z "$(cat "$OUT")" ] || fail "job prune dry-run unexpected: $(cat "$OUT")"
+run_ok -c "$CFG" prune photos --keep 1
+grep -q "deleted $J1OLD" "$OUT" || fail "job prune output: $(cat "$OUT")"
+[ ! -e "$T/cfgdest/$J1OLD" ] || fail "job prune kept old snapshot"
+
+export GNUPGHOME="$T/gnupg"
+run_ok -c "$CFG" backup docs
+run_ok -c "$CFG" list docs
+D1=$(cat "$OUT")
+[ -f "$T/cfgdest2/$D1/data/archive.tar.zst.gpg" ] || fail "job encrypt archive payload missing"
+run_ok -c "$CFG" verify docs "$D1"
+grep -q "snapshot $D1: OK" "$OUT" || fail "job docs verify failed: $(cat "$OUT")"
+run_ok -c "$CFG" restore docs "$D1" "$T/out/jobdocs"
+[ "$(cat "$T/out/jobdocs/keep.txt")" = "keep" ] || fail "job docs restore keep.txt"
+[ "$(cat "$T/out/jobdocs/secret.key")" = "secret" ] || fail "job docs restore secret.key"
+unset GNUPGHOME
+
 echo "test: OK"
