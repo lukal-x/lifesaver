@@ -551,4 +551,43 @@ run_ok list "$INTDEST"
 [ "$(wc -l < "$OUT" | tr -d ' ')" = "1" ] || fail "interrupted recovery snapshot count"
 validate_bag "$T/intdest/$(cat "$OUT")"
 
+# --- Exclude patterns and exclude-from file ---
+mkdir -p "$T/exsrc/cache" "$T/exsrc/sub"
+printf 'keep\n' > "$T/exsrc/keep.txt"
+printf 'skip log\n' > "$T/exsrc/skip.log"
+printf 'drop tmp\n' > "$T/exsrc/drop.tmp"
+printf 'cache\n' > "$T/exsrc/cache/c.txt"
+printf 'secret\n' > "$T/exsrc/secret.key"
+printf 'keep sub\n' > "$T/exsrc/sub/keep2.txt"
+printf 'drop sub\n' > "$T/exsrc/sub/drop2.tmp"
+printf '*.tmp\nsecret.key\n' > "$T/excludes.txt"
+EXDEST="user1@127.0.0.1:$T/exdest"
+run_ok backup --dry-run --exclude=cache --exclude='*.log' --exclude-from="$T/excludes.txt" "$T/exsrc" "$EXDEST"
+grep -q '^transfer  keep.txt$' "$OUT" || fail "exclude dry-run missing keep.txt: $(cat "$OUT")"
+grep -q '^transfer  sub/keep2.txt$' "$OUT" || fail "exclude dry-run missing sub/keep2.txt: $(cat "$OUT")"
+if grep -Eq 'skip\.log|drop\.tmp|drop2\.tmp|secret\.key|cache/' "$OUT"; then
+    fail "exclude dry-run listed excluded file: $(cat "$OUT")"
+fi
+[ ! -e "$T/exdest" ] || fail "dry-run with excludes created destination"
+
+run_ok backup --exclude cache --exclude '*.log' --exclude-from "$T/excludes.txt" "$T/exsrc" "$EXDEST"
+run_ok list "$EXDEST"
+EXSNAP=$(cat "$OUT")
+run_ok list "$EXDEST" "$EXSNAP"
+EXPECT_EX=$(printf '%s\n%s' 'keep.txt' 'sub/keep2.txt')
+[ "$(cat "$OUT")" = "$EXPECT_EX" ] || fail "exclude snapshot listing: $(cat "$OUT")"
+[ -f "$T/exdest/$EXSNAP/data/keep.txt" ] || fail "excluded backup missing keep.txt"
+[ -f "$T/exdest/$EXSNAP/data/sub/keep2.txt" ] || fail "excluded backup missing sub/keep2.txt"
+[ ! -e "$T/exdest/$EXSNAP/data/skip.log" ] || fail "exclude pattern did not exclude skip.log"
+[ ! -e "$T/exdest/$EXSNAP/data/drop.tmp" ] || fail "exclude-from did not exclude drop.tmp"
+[ ! -e "$T/exdest/$EXSNAP/data/sub/drop2.tmp" ] || fail "exclude-from did not exclude sub/drop2.tmp"
+[ ! -e "$T/exdest/$EXSNAP/data/secret.key" ] || fail "exclude-from did not exclude secret.key"
+[ ! -e "$T/exdest/$EXSNAP/data/cache" ] || fail "exclude did not exclude cache dir"
+validate_bag "$T/exdest/$EXSNAP"
+run_ok verify "$EXDEST" "$EXSNAP"
+grep -q "snapshot $EXSNAP: OK" "$OUT" || fail "verify excluded snapshot: $(cat "$OUT")"
+run_ok restore "$EXDEST" "$EXSNAP" "$T/out/exrestore"
+[ "$(cat "$T/out/exrestore/keep.txt")" = "keep" ] || fail "exclude restore keep.txt wrong"
+[ ! -e "$T/out/exrestore/drop.tmp" ] || fail "exclude restore included excluded file"
+
 echo "test: OK"

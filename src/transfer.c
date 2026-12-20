@@ -271,6 +271,7 @@ static char *make_prev_abs(struct remote *r, const char *prev_bag_path,
 
 static int run_rsync(const struct dest *d, const char *src_arg,
                      const char *remote_dest, const char *link_opt,
+                     const struct transfer_filters *filters,
                      int dry_run, int itemize_twice,
                      char **out, int *exit_status,
                      char *err, size_t errlen)
@@ -278,7 +279,7 @@ static int run_rsync(const struct dest *d, const char *src_arg,
     char ssh_cmd[1024];
     make_ssh_cmd(d, ssh_cmd, sizeof(ssh_cmd));
 
-    char *argv[52];
+    char *argv[320];
     int ac = 0;
     argv[ac++] = "rsync";
     argv[ac++] = "-D";
@@ -298,6 +299,18 @@ static int run_rsync(const struct dest *d, const char *src_arg,
     argv[ac++] = "--human-readable";
     argv[ac++] = "--delete";
     argv[ac++] = "--compress";
+    /* from the reference: rsync-time-backup/rsync_tmbackup.sh:571 --exclude-from
+     * and rsync.1.md --exclude/--exclude-from filter options. */
+    if(filters) {
+        for(size_t i = 0; i < filters->exclude_count; i++) {
+            argv[ac++] = "--exclude";
+            argv[ac++] = (char *)filters->exclude[i];
+        }
+        for(size_t i = 0; i < filters->exclude_from_count; i++) {
+            argv[ac++] = "--exclude-from";
+            argv[ac++] = (char *)filters->exclude_from[i];
+        }
+    }
     if(dry_run)
         argv[ac++] = "--dry-run";
     if(link_opt)
@@ -327,6 +340,7 @@ static char *make_src_arg(const char *local_root)
 int transfer_tree(struct remote *r, const struct dest *d,
                   const char *local_root, const char *bag_path,
                   const char *prev_bag_path,
+                  const struct transfer_filters *filters,
                   struct transfer_stats *stats, char *err, size_t errlen)
 {
     struct transfer_stats local_stats;
@@ -384,7 +398,7 @@ int transfer_tree(struct remote *r, const struct dest *d,
 
     char *out = NULL;
     int exit_status = 0;
-    int rc = run_rsync(d, src_arg, remote_dest, link_opt, 0, 0,
+    int rc = run_rsync(d, src_arg, remote_dest, link_opt, filters, 0, 0,
                        &out, &exit_status, err, errlen);
     if(rc == 0 && exit_status != 0) {
         tail_error(err, errlen, out ? out : "");
@@ -455,7 +469,8 @@ static void print_itemized(const char *out, int deletions_only, FILE *fp)
 
 int transfer_preview(struct remote *r, const struct dest *d,
                      const char *local_root, const char *base_path,
-                     const char *prev_bag_path, FILE *out,
+                     const char *prev_bag_path,
+                     const struct transfer_filters *filters, FILE *out,
                      char *err, size_t errlen)
 {
     struct stat root_st;
@@ -512,7 +527,7 @@ int transfer_preview(struct remote *r, const struct dest *d,
 
     char *out1 = NULL;
     int status1 = 0;
-    int rc = run_rsync(d, src_arg, remote_dest, link_opt, 1, 1,
+    int rc = run_rsync(d, src_arg, remote_dest, link_opt, filters, 1, 1,
                        &out1, &status1, err, errlen);
     if(rc == 0 && status1 != 0) {
         tail_error(err, errlen, out1 ? out1 : "");
@@ -535,7 +550,7 @@ int transfer_preview(struct remote *r, const struct dest *d,
                      prev_abs);
             char *out2 = NULL;
             int status2 = 0;
-            rc = run_rsync(d, src_arg, prev_dest, link_opt, 1, 0,
+            rc = run_rsync(d, src_arg, prev_dest, link_opt, filters, 1, 0,
                            &out2, &status2, err, errlen);
             if(rc == 0 && status2 != 0) {
                 tail_error(err, errlen, out2 ? out2 : "");

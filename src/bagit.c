@@ -168,57 +168,76 @@ static int rm_rf(const char *path)
     return unlink(path);
 }
 
-static int mirror_tree(const char *src_dir, const char *dst_dir,
+/* Mirror the actual remote bag data/ tree into the local temp bag as
+ * symlinks to the local source files so bagit.py hashes exactly the payload
+ * that was transferred (honoring rsync excludes and symlinks). */
+static int mirror_tree(struct remote *r, const char *remote_dir,
+                       const char *local_src_dir, const char *dst_dir,
                        char *err, size_t errlen)
 {
-    DIR *dir = opendir(src_dir);
-    if(!dir) {
-        set_err(err, errlen, "cannot open %s: %s", src_dir, strerror(errno));
+    LIBSSH2_SFTP_HANDLE *dh = libssh2_sftp_opendir(r->sftp, remote_dir);
+    if(!dh) {
+        set_err(err, errlen, "cannot open remote %s: SFTP error %lu",
+                remote_dir, libssh2_sftp_last_error(r->sftp));
         return -1;
     }
-    struct dirent *de;
     int rc = 0;
-    while(rc == 0 && (de = readdir(dir)) != NULL) {
-        if(strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+    char name[512];
+    LIBSSH2_SFTP_ATTRIBUTES rdattrs;
+    while(rc == 0) {
+        ssize_t n = libssh2_sftp_readdir_ex(dh, name, sizeof(name),
+                                            NULL, 0, &rdattrs);
+        if(n == 0)
+            break;
+        if(n < 0) {
+            set_err(err, errlen, "cannot read remote %s: SFTP error %ld",
+                    remote_dir, (long)n);
+            rc = -1;
+            break;
+        }
+        name[sizeof(name) - 1] = '\0';
+        if(strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
             continue;
-        char *src = path_join(src_dir, de->d_name);
-        char *dst = path_join(dst_dir, de->d_name);
-        if(!src || !dst) {
+        char *remote_child = path_join(remote_dir, name);
+        char *src = path_join(local_src_dir, name);
+        char *dst = path_join(dst_dir, name);
+        if(!remote_child || !src || !dst) {
+            free(remote_child);
             free(src);
             free(dst);
             set_err(err, errlen, "out of memory");
             rc = -1;
             break;
         }
-        struct stat st;
-        if(lstat(src, &st) != 0) {
-            set_err(err, errlen, "cannot stat %s: %s", src, strerror(errno));
+        LIBSSH2_SFTP_ATTRIBUTES attrs;
+        memset(&attrs, 0, sizeof(attrs));
+        if(libssh2_sftp_lstat(r->sftp, remote_child, &attrs) != 0) {
+            set_err(err, errlen, "cannot stat remote %s: SFTP error %lu",
+                    remote_child, libssh2_sftp_last_error(r->sftp));
             rc = -1;
         }
-        else if(S_ISDIR(st.st_mode)) {
+        else if((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
+                LIBSSH2_SFTP_S_ISDIR(attrs.permissions)) {
             if(mkdir(dst, 0700) != 0) {
                 set_err(err, errlen, "cannot create %s: %s",
                         dst, strerror(errno));
                 rc = -1;
             }
             else
-                rc = mirror_tree(src, dst, err, errlen);
+                rc = mirror_tree(r, remote_child, src, dst, err, errlen);
         }
-        else if(S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
+        else {
             if(symlink(src, dst) != 0) {
                 set_err(err, errlen, "cannot symlink %s: %s",
                         dst, strerror(errno));
                 rc = -1;
             }
         }
-        else {
-            set_err(err, errlen, "unsupported file type in source: %s", src);
-            rc = -1;
-        }
+        free(remote_child);
         free(src);
         free(dst);
     }
-    closedir(dir);
+    libssh2_sftp_closedir(dh);
     return rc;
 }
 
@@ -358,7 +377,15 @@ int bagit_write_manifests(struct remote *r, const char *bag_path,
                 tmp_data, strerror(errno));
         goto out;
     }
-    if(mirror_tree(abs_source, tmp_data, err, errlen) != 0)
+    char *remote_data = path_join(bag_path, "data");
+    if(!remote_data) {
+        set_err(err, errlen, "out of memory");
+        goto out;
+    }
+    int mirror_rc = mirror_tree(r, remote_data, abs_source, tmp_data,
+                                err, errlen);
+    free(remote_data);
+    if(mirror_rc != 0)
         goto out;
 
     vendor_dir = find_vendor_bagit();

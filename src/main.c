@@ -20,7 +20,7 @@ static int usage(void)
 {
     fprintf(stderr,
             "usage:\n"
-            "  lifesaver backup  [--dry-run] <dir> <user@host:path>\n"
+            "  lifesaver backup  [--dry-run] [--exclude PAT]... [--exclude-from FILE] <dir> <user@host:path>\n"
             "  lifesaver restore <user@host:path> <snapshot> <dir>\n"
             "  lifesaver restore <user@host:path> <snapshot> <path> <dir>\n"
             "  lifesaver list    <user@host:path> [snapshot]\n"
@@ -67,10 +67,34 @@ int main(int argc, char **argv)
         int dry_run = 0;
         const char *src_arg = NULL;
         const char *dest_arg = NULL;
+        const char *exclude_list[64];
+        size_t n_exclude = 0;
+        const char *exclude_from_list[64];
+        size_t n_exclude_from = 0;
         for(int i = 2; i < argc; i++) {
             if(strcmp(argv[i], "--dry-run") == 0 ||
                strcmp(argv[i], "-n") == 0)
                 dry_run = 1;
+            else if(strcmp(argv[i], "--exclude") == 0) {
+                if(i + 1 >= argc || n_exclude >= 64)
+                    return usage();
+                exclude_list[n_exclude++] = argv[++i];
+            }
+            else if(strncmp(argv[i], "--exclude=", 10) == 0) {
+                if(n_exclude >= 64)
+                    return usage();
+                exclude_list[n_exclude++] = argv[i] + 10;
+            }
+            else if(strcmp(argv[i], "--exclude-from") == 0) {
+                if(i + 1 >= argc || n_exclude_from >= 64)
+                    return usage();
+                exclude_from_list[n_exclude_from++] = argv[++i];
+            }
+            else if(strncmp(argv[i], "--exclude-from=", 15) == 0) {
+                if(n_exclude_from >= 64)
+                    return usage();
+                exclude_from_list[n_exclude_from++] = argv[i] + 15;
+            }
             else if(!src_arg)
                 src_arg = argv[i];
             else if(!dest_arg)
@@ -80,6 +104,12 @@ int main(int argc, char **argv)
         }
         if(!src_arg || !dest_arg)
             return usage();
+        struct transfer_filters filters = {
+            .exclude = exclude_list,
+            .exclude_count = n_exclude,
+            .exclude_from = exclude_from_list,
+            .exclude_from_count = n_exclude_from,
+        };
         struct dest d;
         if(parse_or_report(dest_arg, &d) != 0)
             return 2;
@@ -112,7 +142,7 @@ int main(int argc, char **argv)
                 return 1;
             }
             int rc = transfer_preview(&r, &d, src_arg, d.path, prev_path,
-                                      stdout, err, sizeof(err));
+                                      &filters, stdout, err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
             free(prev_path);
@@ -189,7 +219,7 @@ int main(int argc, char **argv)
         memset(&stats, 0, sizeof(stats));
         if(rc == 0) {
             rc = transfer_tree(&r, &d, src_arg, tmp_path, prev_path,
-                               &stats, err, sizeof(err));
+                               &filters, &stats, err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
         }
