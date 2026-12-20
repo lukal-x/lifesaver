@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include "bagit.h"
 #include "snapshot.h"
 #include "ssh.h"
 #include "transfer.h"
@@ -84,23 +85,25 @@ int main(int argc, char **argv)
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
         }
+        if(rc == 0) {
+            rc = bagit_write_manifests(&r, bag_path, argv[2],
+                                       err, sizeof(err));
+            if(rc != 0)
+                fprintf(stderr, "lifesaver: %s\n", err);
+        }
 
         if(rc == 0)
             fprintf(stderr,
-                    "lifesaver: created snapshot bag %s/%s "
+                    "lifesaver: created snapshot bag %s "
                     "(%lu files, %lu transferred, %lu hardlinked, %llu bytes)\n",
-                    d.path, name, stats.files, stats.transferred,
+                    bag_path, stats.files, stats.transferred,
                     stats.hardlinked, stats.bytes);
 
         free(bag_path);
         free(prev_path);
         remote_close(&r);
         dest_free(&d);
-        if(rc != 0)
-            return 1;
-        fprintf(stderr,
-                "lifesaver: backup incomplete: manifests not implemented yet\n");
-        return 1;
+        return rc == 0 ? 0 : 1;
     }
     if(strcmp(argv[1], "restore") == 0) {
         if(argc != 5)
