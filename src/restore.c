@@ -270,3 +270,139 @@ int restore_snapshot(struct remote *r, const char *base_path,
     free(data_path);
     return rc;
 }
+
+static int normalize_rel_path(const char *path, char **out,
+                              char *err, size_t errlen)
+{
+    if(!path || !*path) {
+        set_err(err, errlen, "empty path");
+        return -1;
+    }
+    if(path[0] == '/') {
+        set_err(err, errlen, "path must be relative to snapshot data/: %s",
+                path);
+        return -1;
+    }
+    size_t len = strlen(path);
+    while(len > 1 && path[len - 1] == '/')
+        len--;
+    char *copy = malloc(len + 1);
+    if(!copy) {
+        set_err(err, errlen, "out of memory");
+        return -1;
+    }
+    memcpy(copy, path, len);
+    copy[len] = '\0';
+
+    char *p = copy;
+    while(*p) {
+        char *slash = strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if(clen == 0 || (clen == 1 && p[0] == '.') ||
+           (clen == 2 && p[0] == '.' && p[1] == '.')) {
+            set_err(err, errlen, "invalid snapshot path: %s", path);
+            free(copy);
+            return -1;
+        }
+        if(!slash)
+            break;
+        p = slash + 1;
+    }
+    *out = copy;
+    return 0;
+}
+
+static int ensure_parent_dir(const char *path, char *err, size_t errlen)
+{
+    char *parent = strdup(path);
+    if(!parent) {
+        set_err(err, errlen, "out of memory");
+        return -1;
+    }
+    char *slash = strrchr(parent, '/');
+    if(slash && slash != parent)
+        *slash = '\0';
+    else if(slash == parent)
+        parent[1] = '\0';
+    else {
+        free(parent);
+        parent = strdup(".");
+        if(!parent) {
+            set_err(err, errlen, "out of memory");
+            return -1;
+        }
+    }
+    int rc = ensure_local_dir(parent, err, errlen);
+    free(parent);
+    return rc;
+}
+
+int restore_snapshot_path(struct remote *r, const char *base_path,
+                          const char *snapshot_name, const char *path,
+                          const char *local_dir,
+                          char *err, size_t errlen)
+{
+    if(!snapshot_name_is_valid(snapshot_name)) {
+        set_err(err, errlen, "invalid snapshot name: %s", snapshot_name);
+        return -1;
+    }
+    char *rel = NULL;
+    if(normalize_rel_path(path, &rel, err, errlen) != 0)
+        return -1;
+
+    char *snap_path = snapshot_path_join(base_path, snapshot_name);
+    char *data_path = snap_path ? snapshot_path_join(snap_path, "data") : NULL;
+    free(snap_path);
+    char *remote_path = data_path ? path_join(data_path, rel) : NULL;
+    char *local_target = path_join(local_dir, rel);
+    if(!data_path || !remote_path || !local_target) {
+        set_err(err, errlen, "out of memory");
+        free(rel);
+        free(data_path);
+        free(remote_path);
+        free(local_target);
+        return -1;
+    }
+    free(rel);
+
+    LIBSSH2_SFTP_ATTRIBUTES attrs;
+    memset(&attrs, 0, sizeof(attrs));
+    if(libssh2_sftp_lstat(r->sftp, remote_path, &attrs) != 0) {
+        set_err(err, errlen, "path not found in snapshot %s: %s",
+                snapshot_name, path);
+        free(data_path);
+        free(remote_path);
+        free(local_target);
+        return -1;
+    }
+
+    int rc = 0;
+    if((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
+       LIBSSH2_SFTP_S_ISDIR(attrs.permissions)) {
+        if(ensure_local_dir(local_target, err, errlen) == 0) {
+            rc = restore_dir(r->sftp, remote_path, local_target,
+                             err, errlen);
+            if(rc == 0)
+                apply_attrs(local_target, &attrs);
+        }
+        else
+            rc = -1;
+    }
+    else if((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
+            LIBSSH2_SFTP_S_ISREG(attrs.permissions)) {
+        if(ensure_parent_dir(local_target, err, errlen) == 0)
+            rc = restore_file(r->sftp, remote_path, local_target,
+                              &attrs, err, errlen);
+        else
+            rc = -1;
+    }
+    else {
+        set_err(err, errlen, "unsupported entry type: %s", remote_path);
+        rc = -1;
+    }
+
+    free(data_path);
+    free(remote_path);
+    free(local_target);
+    return rc;
+}

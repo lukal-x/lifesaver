@@ -17,6 +17,7 @@ static int usage(void)
             "usage:\n"
             "  lifesaver backup  <dir> <user@host:path>   take a snapshot\n"
             "  lifesaver restore <user@host:path> <snapshot> <dir>\n"
+            "  lifesaver restore <user@host:path> <snapshot> <path> <dir>\n"
             "  lifesaver list    <user@host:path> [snapshot]\n"
             "  lifesaver verify  <user@host:path> <snapshot>\n");
     return 2;
@@ -167,7 +168,7 @@ int main(int argc, char **argv)
         return rc == 0 ? 0 : 1;
     }
     if(strcmp(argv[1], "restore") == 0) {
-        if(argc != 5)
+        if(argc != 5 && argc != 6)
             return usage();
         struct dest d;
         if(parse_or_report(argv[2], &d) != 0)
@@ -179,8 +180,13 @@ int main(int argc, char **argv)
             dest_free(&d);
             return 1;
         }
-        int rc = restore_snapshot(&r, d.path, argv[3], argv[4],
+        int rc;
+        if(argc == 5)
+            rc = restore_snapshot(&r, d.path, argv[3], argv[4],
                                   err, sizeof(err));
+        else
+            rc = restore_snapshot_path(&r, d.path, argv[3], argv[4],
+                                       argv[5], err, sizeof(err));
         if(rc != 0)
             fprintf(stderr, "lifesaver: %s\n", err);
         remote_close(&r);
