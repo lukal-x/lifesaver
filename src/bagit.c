@@ -418,6 +418,7 @@ int bagit_write_manifests(struct remote *r, const char *bag_path,
         "if not os.path.exists('manifest-sha256.txt'):\n"
         "    open('manifest-sha256.txt', 'w').close()\n"
         "info = bagit._load_tag_file('bag-info.txt')\n"
+        "info.pop('Lifesaver-Incomplete', None)\n"
         "info['Payload-Oxum'] = '%d.%d' % (total_bytes, total_files)\n"
         "bagit._make_tag_file('bag-info.txt', info)\n"
         "bagit._make_tagmanifest_file('sha256', BAG_DIR, encoding='utf-8')\n";

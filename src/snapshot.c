@@ -143,6 +143,9 @@ int bag_skeleton_create(LIBSSH2_SFTP *sftp, const char *bag_path,
                        "Bag-Software-Agent: lifesaver\n"
                        "Bagging-Date: %s\n",
                        bagging_date);
+    if(off > 0 && (size_t)off < sizeof(info))
+        off += snprintf(info + off, sizeof(info) - (size_t)off,
+                        "Lifesaver-Incomplete: yes\n");
     if(archive && off > 0 && (size_t)off < sizeof(info))
         off += snprintf(info + off, sizeof(info) - (size_t)off,
                         "Lifesaver-Format: archive\n");

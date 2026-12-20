@@ -544,7 +544,7 @@ wait "$INT_BG" 2>/dev/null || true
 ls -d "$T/intdest"/.tmp-* >/dev/null 2>&1 || fail "expected stale temp after kill"
 run_ok backup "$T/locksrc" "$INTDEST"
 grep -qi 'removing stale lockfile' "$ERR" || fail "stale lock recovery missing: $(cat "$ERR")"
-grep -qi 'removing stale temporary' "$ERR" || fail "stale temp recovery missing: $(cat "$ERR")"
+grep -qi 'resuming incomplete backup' "$ERR" || fail "resume recovery notice missing: $(cat "$ERR")"
 [ ! -e "$T/intdest/.lifesaver.lock" ] || fail "lock left after interrupted recovery"
 [ -z "$(ls -a "$T/intdest" | grep '^\.tmp-' || true)" ] || fail "stale temp left after recovery"
 run_ok list "$INTDEST"
@@ -1029,5 +1029,54 @@ run_ok -c "$CFG" list photos
 [ "$(cat "$OUT")" = "job-renamed" ] || fail "job rename list: $(cat "$OUT")"
 run_ok -c "$CFG" delete photos "job-renamed" --force
 [ ! -e "$T/cfgdest/job-renamed" ] || fail "job delete kept snapshot"
+
+# --- Resume interrupted large transfer (rsync --partial-dir) ---
+mkdir -p "$T/resumesrc"
+python3 - "$T/resumesrc/big.bin" <<'PY'
+import os, sys
+size = 2 * 1024 * 1024
+with open(sys.argv[1], 'wb') as f:
+    f.write(os.urandom(size))
+PY
+RESUMEDEST="user1@127.0.0.1:$T/resumedest"
+LIFESAVER_SSH_PORT="$PORT" HOME="$T/home" \
+    SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \
+    setsid "$BIN" backup --bwlimit 200 "$T/resumesrc" "$RESUMEDEST" \
+    >"$T/resume1.out" 2>"$T/resume1.err" &
+RESUME_BG=$!
+seen=0
+PART=""
+i=0
+while [ "$i" -lt 600 ]; do
+    PART=$(find "$T/resumedest" -type f -path '*/.tmp-*/data/.big.bin.*' 2>/dev/null | head -n 1)
+    if [ -n "$PART" ]; then
+        PS=$(stat -c '%s' "$PART" 2>/dev/null || echo 0)
+        if [ "$PS" -ge 200000 ]; then seen=1; break; fi
+    fi
+    kill -0 "$RESUME_BG" 2>/dev/null || break
+    sleep 0.05
+    i=$((i + 1))
+done
+if [ "$seen" != "1" ]; then
+    kill -9 "-$RESUME_BG" 2>/dev/null || true
+    wait "$RESUME_BG" 2>/dev/null || true
+    fail "did not observe partial file during throttled backup: $(cat "$T/resume1.err" 2>/dev/null)"
+fi
+kill -9 "-$RESUME_BG" 2>/dev/null || true
+wait "$RESUME_BG" 2>/dev/null || true
+sleep 0.3
+[ -f "$T/resumedest/.lifesaver.lock" ] || fail "expected stale lock after partial kill"
+run_ok backup "$T/resumesrc" "$RESUMEDEST"
+grep -qi 'resuming incomplete backup' "$ERR" || fail "partial resume notice missing: $(cat "$ERR")"
+TRANSFERRED=$(sed -n 's/.*(1 files, 1 transferred, 0 hardlinked, \([0-9][0-9]*\) bytes).*/\1/p' "$ERR")
+[ -n "$TRANSFERRED" ] || fail "could not parse resume stats: $(cat "$ERR")"
+SIZE=$(stat -c '%s' "$T/resumesrc/big.bin")
+[ "$TRANSFERRED" -lt "$SIZE" ] || fail "resume retransferred full file: $TRANSFERRED >= $SIZE"
+run_ok list "$RESUMEDEST"
+RSNAP=$(cat "$OUT")
+cmp "$T/resumesrc/big.bin" "$T/resumedest/$RSNAP/data/big.bin" || fail "resumed file content differs"
+validate_bag "$T/resumedest/$RSNAP"
+[ -z "$(ls -a "$T/resumedest" | grep '^\.tmp-' || true)" ] || fail "temp left after partial resume"
+[ -z "$(find "$T/resumedest/$RSNAP/data" -name '.rsync-partial' -print)" ] || fail "rsync partial dir left in snapshot"
 
 echo "test: OK"

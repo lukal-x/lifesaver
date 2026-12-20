@@ -320,6 +320,11 @@ static int run_rsync(const struct dest *d, const char *src_arg,
             argv[ac++] = (char *)filters->exclude_from[i];
         }
     }
+    /* from the reference: rsync.1.md --partial/--partial-dir (3947-3992):
+     * keep partially transferred files in a relative per-destination-dir
+     * partial directory so an interrupted run resumes on the next attempt. */
+    if(!dry_run)
+        argv[ac++] = "--partial-dir=.rsync-partial";
     if(filters && filters->bwlimit) {
         argv[ac++] = "--bwlimit";
         argv[ac++] = (char *)filters->bwlimit;

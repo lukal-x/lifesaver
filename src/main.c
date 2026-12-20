@@ -442,11 +442,27 @@ int main(int argc, char **argv)
             else
                 locked = 1;
         }
+        char resume_name[512] = "";
         if(rc == 0) {
-            rc = cleanup_stale_temps(&r, d.path, err, sizeof(err));
+            rc = cleanup_stale_temps(&r, d.path, !archive_mode,
+                                     resume_name, sizeof(resume_name),
+                                     err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
+            else if(resume_name[0]) {
+                char *resume_path = snapshot_path_join(d.path, resume_name);
+                if(!resume_path) {
+                    fprintf(stderr, "lifesaver: out of memory\n");
+                    rc = -1;
+                }
+                else {
+                    free(tmp_path);
+                    tmp_path = resume_path;
+                }
+            }
         }
+        int resumed = resume_name[0] != '\0';
+        int keep_temp = resumed;
 
         char prev_name[512];
         int has_prev = 0;
@@ -469,10 +485,17 @@ int main(int argc, char **argv)
 
         char date[32];
         snapshot_bagging_date(now, date, sizeof(date));
-        if(rc == 0) {
+        if(rc == 0 && !resumed) {
             rc = bag_skeleton_create(r.sftp, tmp_path, date, archive_mode,
                                      encryption_tag, encryption_mode,
                                      err, sizeof(err));
+            if(rc != 0)
+                fprintf(stderr, "lifesaver: %s\n", err);
+        }
+
+        if(rc == 0 && resumed && !archive_mode) {
+            rc = promote_rsync_temp_files(&r, tmp_path, src_arg,
+                                          err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
         }
@@ -574,8 +597,10 @@ int main(int argc, char **argv)
         if(rc == 0 && !archive_mode) {
             rc = transfer_tree(&r, &d, src_arg, tmp_path, prev_path,
                                &filters, &stats, err, sizeof(err));
-            if(rc != 0)
+            if(rc != 0) {
                 fprintf(stderr, "lifesaver: %s\n", err);
+                keep_temp = 1;
+            }
         }
         if(rc == 0) {
             rc = bagit_write_manifests(&r, tmp_path, src_arg,
@@ -591,8 +616,10 @@ int main(int argc, char **argv)
                 fprintf(stderr, "lifesaver: %s\n", err);
         }
         if(rc != 0) {
-            char ignore[256];
-            snapshot_remove_tree(r.sftp, tmp_path, ignore, sizeof(ignore));
+            if(!keep_temp) {
+                char ignore[256];
+                snapshot_remove_tree(r.sftp, tmp_path, ignore, sizeof(ignore));
+            }
         }
         else {
             fprintf(stderr,
