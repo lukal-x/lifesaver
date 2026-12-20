@@ -23,4 +23,13 @@ int snapshot_create(struct remote *r, const char *base_path,
 int snapshot_find_previous(LIBSSH2_SFTP *sftp, const char *base_path,
                            const char *current_name,
                            char *out_name, size_t outlen);
+/* Ensure the destination base directory exists. */
+int snapshot_ensure_base(LIBSSH2_SFTP *sftp, const char *base_path,
+                         char *err, size_t errlen);
+/* Atomically rename temp_path to final_path on the remote. */
+int snapshot_publish(LIBSSH2_SFTP *sftp, const char *temp_path,
+                     const char *final_path, char *err, size_t errlen);
+/* Best-effort recursive removal of a remote tree. */
+int snapshot_remove_tree(LIBSSH2_SFTP *sftp, const char *path,
+                         char *err, size_t errlen);
 #endif

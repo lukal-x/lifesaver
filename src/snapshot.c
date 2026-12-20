@@ -154,47 +154,120 @@ out:
     return rc;
 }
 
+int snapshot_ensure_base(LIBSSH2_SFTP *sftp, const char *base_path,
+                         char *err, size_t errlen)
+{
+    LIBSSH2_SFTP_ATTRIBUTES attrs;
+    if(libssh2_sftp_stat(sftp, base_path, &attrs) == 0)
+        return 0;
+
+    size_t blen = strlen(base_path);
+    while(blen > 1 && base_path[blen - 1] == '/')
+        blen--;
+    char *base_copy = malloc(blen + 1);
+    if(!base_copy) {
+        set_err(err, errlen, "out of memory");
+        return -1;
+    }
+    memcpy(base_copy, base_path, blen);
+    base_copy[blen] = '\0';
+    if(libssh2_sftp_mkdir(sftp, base_copy,
+                          LIBSSH2_SFTP_S_IRWXU | LIBSSH2_SFTP_S_IRGRP |
+                          LIBSSH2_SFTP_S_IXGRP | LIBSSH2_SFTP_S_IROTH |
+                          LIBSSH2_SFTP_S_IXOTH) != 0) {
+        int rc = sftp_error(sftp, "cannot create directory",
+                            base_copy, err, errlen);
+        free(base_copy);
+        return rc;
+    }
+    free(base_copy);
+    return 0;
+}
+
 int snapshot_create(struct remote *r, const char *base_path,
                     const char *name, time_t when, char *err, size_t errlen)
 {
+    if(snapshot_ensure_base(r->sftp, base_path, err, errlen) != 0)
+        return -1;
     char *bag_path = snapshot_path_join(base_path, name);
     if(!bag_path) {
         set_err(err, errlen, "out of memory");
         return -1;
     }
-
-    /* Ensure the destination base directory exists. */
-    LIBSSH2_SFTP_ATTRIBUTES attrs;
-    if(libssh2_sftp_stat(r->sftp, base_path, &attrs) != 0) {
-        size_t blen = strlen(base_path);
-        while(blen > 1 && base_path[blen - 1] == '/')
-            blen--;
-        char *base_copy = malloc(blen + 1);
-        if(!base_copy) {
-            free(bag_path);
-            set_err(err, errlen, "out of memory");
-            return -1;
-        }
-        memcpy(base_copy, base_path, blen);
-        base_copy[blen] = '\0';
-        if(libssh2_sftp_mkdir(r->sftp, base_copy,
-                              LIBSSH2_SFTP_S_IRWXU | LIBSSH2_SFTP_S_IRGRP |
-                              LIBSSH2_SFTP_S_IXGRP | LIBSSH2_SFTP_S_IROTH |
-                              LIBSSH2_SFTP_S_IXOTH) != 0) {
-            int rc = sftp_error(r->sftp, "cannot create directory",
-                                base_copy, err, errlen);
-            free(base_copy);
-            free(bag_path);
-            return rc;
-        }
-        free(base_copy);
-    }
-
     char date[32];
     snapshot_bagging_date(when, date, sizeof(date));
     int rc = bag_skeleton_create(r->sftp, bag_path, date, err, errlen);
     free(bag_path);
     return rc;
+}
+
+int snapshot_publish(LIBSSH2_SFTP *sftp, const char *temp_path,
+                     const char *final_path, char *err, size_t errlen)
+{
+    int rc = libssh2_sftp_rename_ex(
+        sftp, temp_path, (unsigned int)strlen(temp_path),
+        final_path, (unsigned int)strlen(final_path),
+        LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_NATIVE);
+    if(rc != 0) {
+        set_err(err, errlen, "cannot rename %s to %s: SFTP error %lu",
+                temp_path, final_path, libssh2_sftp_last_error(sftp));
+        return -1;
+    }
+    return 0;
+}
+
+int snapshot_remove_tree(LIBSSH2_SFTP *sftp, const char *path,
+                         char *err, size_t errlen)
+{
+    LIBSSH2_SFTP_ATTRIBUTES attrs;
+    if(libssh2_sftp_lstat(sftp, path, &attrs) != 0)
+        return 0;
+
+    if((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
+       LIBSSH2_SFTP_S_ISDIR(attrs.permissions)) {
+        LIBSSH2_SFTP_HANDLE *dh = libssh2_sftp_opendir(sftp, path);
+        if(!dh)
+            return sftp_error(sftp, "cannot open directory", path, err, errlen);
+        int rc = 0;
+        char name[512];
+        LIBSSH2_SFTP_ATTRIBUTES entry_attrs;
+        for(;;) {
+            ssize_t n = libssh2_sftp_readdir_ex(dh, name, sizeof(name),
+                                                NULL, 0, &entry_attrs);
+            if(n == 0)
+                break;
+            if(n < 0) {
+                rc = sftp_error(sftp, "cannot read directory", path,
+                                err, errlen);
+                break;
+            }
+            name[sizeof(name) - 1] = '\0';
+            if(strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                continue;
+            char *child = snapshot_path_join(path, name);
+            if(!child) {
+                set_err(err, errlen, "out of memory");
+                rc = -1;
+                break;
+            }
+            if(snapshot_remove_tree(sftp, child, err, errlen) != 0)
+                rc = -1;
+            free(child);
+            if(rc != 0)
+                break;
+        }
+        libssh2_sftp_closedir(dh);
+        if(rc != 0)
+            return rc;
+        if(libssh2_sftp_rmdir_ex(sftp, path, (unsigned int)strlen(path)) != 0)
+            return sftp_error(sftp, "cannot remove directory", path,
+                              err, errlen);
+        return 0;
+    }
+
+    if(libssh2_sftp_unlink_ex(sftp, path, (unsigned int)strlen(path)) != 0)
+        return sftp_error(sftp, "cannot remove", path, err, errlen);
+    return 0;
 }
 
 static int looks_like_snapshot(const char *name)
@@ -216,8 +289,12 @@ int snapshot_find_previous(LIBSSH2_SFTP *sftp, const char *base_path,
                            char *out_name, size_t outlen)
 {
     LIBSSH2_SFTP_HANDLE *dh = libssh2_sftp_opendir(sftp, base_path);
-    if(!dh)
+    if(!dh) {
+        LIBSSH2_SFTP_ATTRIBUTES base_attrs;
+        if(libssh2_sftp_stat(sftp, base_path, &base_attrs) != 0)
+            return 0;
         return -1;
+    }
 
     int found = 0;
     char best[512];

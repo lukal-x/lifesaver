@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include "bagit.h"
 #include "snapshot.h"
 #include "ssh.h"
@@ -48,58 +49,90 @@ int main(int argc, char **argv)
             dest_free(&d);
             return 1;
         }
+
         time_t now = time(NULL);
         char name[64];
         snapshot_name(now, name, sizeof(name));
-        if(snapshot_create(&r, d.path, name, now, err, sizeof(err)) != 0) {
-            fprintf(stderr, "lifesaver: %s\n", err);
-            remote_close(&r);
-            dest_free(&d);
-            return 1;
-        }
+        char tmp_name[128];
+        snprintf(tmp_name, sizeof(tmp_name), ".tmp-%s-%ld",
+                 name, (long)getpid());
         char *bag_path = snapshot_path_join(d.path, name);
-        char prev_name[512];
-        int has_prev = snapshot_find_previous(r.sftp, d.path, name,
-                                              prev_name, sizeof(prev_name));
-        char *prev_path = NULL;
-        if(has_prev > 0)
-            prev_path = snapshot_path_join(d.path, prev_name);
-        if(!bag_path || (has_prev > 0 && !prev_path)) {
+        char *tmp_path = snapshot_path_join(d.path, tmp_name);
+        if(!bag_path || !tmp_path) {
             fprintf(stderr, "lifesaver: out of memory\n");
             free(bag_path);
-            free(prev_path);
+            free(tmp_path);
             remote_close(&r);
             dest_free(&d);
             return 1;
         }
 
-        struct transfer_stats stats;
-        int rc = 0;
-        if(has_prev < 0) {
-            fprintf(stderr, "lifesaver: cannot list destination %s\n", d.path);
+        int rc = snapshot_ensure_base(r.sftp, d.path, err, sizeof(err));
+        if(rc != 0)
+            fprintf(stderr, "lifesaver: %s\n", err);
+
+        char prev_name[512];
+        int has_prev = 0;
+        if(rc == 0) {
+            has_prev = snapshot_find_previous(r.sftp, d.path, name,
+                                              prev_name, sizeof(prev_name));
+            if(has_prev < 0) {
+                fprintf(stderr, "lifesaver: cannot list destination %s\n",
+                        d.path);
+                rc = -1;
+            }
+        }
+        char *prev_path = NULL;
+        if(has_prev > 0)
+            prev_path = snapshot_path_join(d.path, prev_name);
+        if(has_prev > 0 && !prev_path) {
+            fprintf(stderr, "lifesaver: out of memory\n");
             rc = -1;
         }
-        else {
-            rc = transfer_tree(&r, argv[2], bag_path, prev_path, &stats,
+
+        char date[32];
+        snapshot_bagging_date(now, date, sizeof(date));
+        if(rc == 0) {
+            rc = bag_skeleton_create(r.sftp, tmp_path, date,
+                                     err, sizeof(err));
+            if(rc != 0)
+                fprintf(stderr, "lifesaver: %s\n", err);
+        }
+
+        struct transfer_stats stats;
+        memset(&stats, 0, sizeof(stats));
+        if(rc == 0) {
+            rc = transfer_tree(&r, argv[2], tmp_path, prev_path, &stats,
                                err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
         }
         if(rc == 0) {
-            rc = bagit_write_manifests(&r, bag_path, argv[2],
+            rc = bagit_write_manifests(&r, tmp_path, argv[2],
                                        err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
         }
-
-        if(rc == 0)
+        if(rc == 0) {
+            rc = snapshot_publish(r.sftp, tmp_path, bag_path,
+                                  err, sizeof(err));
+            if(rc != 0)
+                fprintf(stderr, "lifesaver: %s\n", err);
+        }
+        if(rc != 0) {
+            char ignore[256];
+            snapshot_remove_tree(r.sftp, tmp_path, ignore, sizeof(ignore));
+        }
+        else {
             fprintf(stderr,
                     "lifesaver: created snapshot bag %s "
                     "(%lu files, %lu transferred, %lu hardlinked, %llu bytes)\n",
                     bag_path, stats.files, stats.transferred,
                     stats.hardlinked, stats.bytes);
+        }
 
         free(bag_path);
+        free(tmp_path);
         free(prev_path);
         remote_close(&r);
         dest_free(&d);
