@@ -678,4 +678,46 @@ validate_bag "$T/bwdest/$BWSNAP"
 run_ok verify "$BWDEST" "$BWSNAP"
 grep -q "snapshot $BWSNAP: OK" "$OUT" || fail "bwlimit verify failed: $(cat "$OUT")"
 
+# --- Archive bag (single tar.zst in data/) ---
+mkdir -p "$T/arcsrc/sub/deep"
+printf 'archive a\n' > "$T/arcsrc/a.txt"
+printf 'archive b\n' > "$T/arcsrc/sub/b.txt"
+printf 'deep\n' > "$T/arcsrc/sub/deep/c.txt"
+ln -s a.txt "$T/arcsrc/link.txt"
+ARCDEST="user1@127.0.0.1:$T/arcdest"
+run_ok backup --dry-run --archive "$T/arcsrc" "$ARCDEST"
+grep -q '^transfer  archive.tar.zst$' "$OUT" || fail "archive dry-run output: $(cat "$OUT")"
+[ ! -e "$T/arcdest" ] || fail "archive dry-run created destination"
+
+run_ok backup --archive "$T/arcsrc" "$ARCDEST"
+run_ok list "$ARCDEST"
+ARCSNAP=$(cat "$OUT")
+[ "$(find "$T/arcdest/$ARCSNAP/data" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = "1" ] || fail "archive data not single file"
+[ -f "$T/arcdest/$ARCSNAP/data/archive.tar.zst" ] || fail "archive.tar.zst missing"
+grep -q '^Lifesaver-Format: archive$' "$T/arcdest/$ARCSNAP/bag-info.txt" || fail "archive format marker missing"
+validate_bag "$T/arcdest/$ARCSNAP"
+run_ok verify "$ARCDEST" "$ARCSNAP"
+grep -q "snapshot $ARCSNAP: OK" "$OUT" || fail "archive verify failed: $(cat "$OUT")"
+
+run_ok list "$ARCDEST" "$ARCSNAP"
+EXPECT_ARC=$(printf '%s\n%s\n%s\n%s' 'a.txt' 'link.txt' 'sub/b.txt' 'sub/deep/c.txt')
+[ "$(cat "$OUT")" = "$EXPECT_ARC" ] || fail "archive member listing: $(cat "$OUT")"
+
+run_ok restore "$ARCDEST" "$ARCSNAP" "$T/out/arcwhole"
+[ "$(cat "$T/out/arcwhole/a.txt")" = "archive a" ] || fail "archive whole restore a.txt"
+[ "$(cat "$T/out/arcwhole/sub/deep/c.txt")" = "deep" ] || fail "archive whole restore nested file"
+[ -L "$T/out/arcwhole/link.txt" ] || fail "archive whole restore symlink missing"
+[ "$(readlink "$T/out/arcwhole/link.txt")" = "a.txt" ] || fail "archive whole restore symlink target"
+
+run_ok restore "$ARCDEST" "$ARCSNAP" "sub/b.txt" "$T/out/arcmember"
+[ "$(cat "$T/out/arcmember/sub/b.txt")" = "archive b" ] || fail "archive member restore content"
+[ ! -e "$T/out/arcmember/a.txt" ] || fail "archive member restore copied sibling"
+
+run_ok restore "$ARCDEST" "$ARCSNAP" "sub" "$T/out/arcdir"
+[ "$(cat "$T/out/arcdir/sub/b.txt")" = "archive b" ] || fail "archive subdir restore b.txt"
+[ "$(cat "$T/out/arcdir/sub/deep/c.txt")" = "deep" ] || fail "archive subdir restore nested"
+[ ! -e "$T/out/arcdir/a.txt" ] || fail "archive subdir restore copied sibling"
+
+run_fail restore "$ARCDEST" "$ARCSNAP" "nope.txt" "$T/out/arcmissing"
+
 echo "test: OK"

@@ -1,10 +1,13 @@
+#define _POSIX_C_SOURCE 200809L
 #include <stdlib.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include "bagit.h"
+#include "archive.h"
 #include "cleanup.h"
 #include "diff.h"
 #include "inspect.h"
@@ -20,7 +23,7 @@ static int usage(void)
 {
     fprintf(stderr,
             "usage:\n"
-            "  lifesaver backup  [--dry-run] [--exclude PAT]... [--exclude-from FILE] [--bwlimit KB/s] <dir> <user@host:path>\n"
+            "  lifesaver backup  [--dry-run] [--archive] [--exclude PAT]... [--exclude-from FILE] [--bwlimit KB/s] <dir> <user@host:path>\n"
             "  lifesaver restore <user@host:path> <snapshot> <dir>\n"
             "  lifesaver restore <user@host:path> <snapshot> <path> <dir>\n"
             "  lifesaver list    <user@host:path> [snapshot]\n"
@@ -65,6 +68,7 @@ int main(int argc, char **argv)
 
     if(strcmp(argv[1], "backup") == 0) {
         int dry_run = 0;
+        int archive_mode = 0;
         const char *src_arg = NULL;
         const char *dest_arg = NULL;
         const char *exclude_list[64];
@@ -76,6 +80,9 @@ int main(int argc, char **argv)
             if(strcmp(argv[i], "--dry-run") == 0 ||
                strcmp(argv[i], "-n") == 0)
                 dry_run = 1;
+            else if(strcmp(argv[i], "--archive") == 0 ||
+                    strcmp(argv[i], "--archive-bag") == 0)
+                archive_mode = 1;
             else if(strcmp(argv[i], "--exclude") == 0) {
                 if(i + 1 >= argc || n_exclude >= 64)
                     return usage();
@@ -135,6 +142,14 @@ int main(int argc, char **argv)
             return 1;
         }
         if(dry_run) {
+            if(archive_mode) {
+                if(filters.bwlimit)
+                    fprintf(stdout, "bwlimit  %s KB/s\n", filters.bwlimit);
+                fprintf(stdout, "transfer  %s\n", LIFESAVER_ARCHIVE_NAME);
+                remote_close(&r);
+                dest_free(&d);
+                return 0;
+            }
             char prev_name[512];
             int has_prev = snapshot_find_previous(r.sftp, d.path, NULL,
                                                   prev_name,
@@ -223,7 +238,7 @@ int main(int argc, char **argv)
         char date[32];
         snapshot_bagging_date(now, date, sizeof(date));
         if(rc == 0) {
-            rc = bag_skeleton_create(r.sftp, tmp_path, date,
+            rc = bag_skeleton_create(r.sftp, tmp_path, date, archive_mode,
                                      err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
@@ -231,7 +246,54 @@ int main(int argc, char **argv)
 
         struct transfer_stats stats;
         memset(&stats, 0, sizeof(stats));
-        if(rc == 0) {
+        char *local_archive = NULL;
+        if(rc == 0 && archive_mode) {
+            const char *tmpbase = getenv("TMPDIR");
+            if(!tmpbase || !*tmpbase)
+                tmpbase = "/tmp";
+            size_t tlen = strlen(tmpbase) +
+                          strlen("/lifesaver-archive-XXXXXX") + 1;
+            local_archive = malloc(tlen);
+            if(!local_archive) {
+                fprintf(stderr, "lifesaver: out of memory\n");
+                rc = -1;
+            }
+            else {
+                snprintf(local_archive, tlen,
+                         "%s/lifesaver-archive-XXXXXX", tmpbase);
+                int fd = mkstemp(local_archive);
+                if(fd < 0) {
+                    fprintf(stderr,
+                            "lifesaver: cannot create temporary archive: %s\n",
+                            strerror(errno));
+                    free(local_archive);
+                    local_archive = NULL;
+                    rc = -1;
+                }
+                else
+                    close(fd);
+            }
+            unsigned long long asize = 0;
+            if(rc == 0) {
+                rc = archive_create(src_arg, local_archive, &filters,
+                                    &asize, err, sizeof(err));
+                if(rc != 0)
+                    fprintf(stderr, "lifesaver: %s\n", err);
+            }
+            if(rc == 0) {
+                rc = archive_upload(&r, local_archive, tmp_path,
+                                    err, sizeof(err));
+                if(rc != 0)
+                    fprintf(stderr, "lifesaver: %s\n", err);
+            }
+            if(rc == 0) {
+                stats.files = 1;
+                stats.transferred = 1;
+                stats.hardlinked = 0;
+                stats.bytes = asize;
+            }
+        }
+        if(rc == 0 && !archive_mode) {
             rc = transfer_tree(&r, &d, src_arg, tmp_path, prev_path,
                                &filters, &stats, err, sizeof(err));
             if(rc != 0)
@@ -239,6 +301,7 @@ int main(int argc, char **argv)
         }
         if(rc == 0) {
             rc = bagit_write_manifests(&r, tmp_path, src_arg,
+                                       archive_mode ? local_archive : NULL,
                                        err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
@@ -263,6 +326,10 @@ int main(int argc, char **argv)
 
         if(locked)
             lock_release(&r, &lock);
+        if(local_archive) {
+            unlink(local_archive);
+            free(local_archive);
+        }
         free(bag_path);
         free(tmp_path);
         free(prev_path);

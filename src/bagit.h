@@ -11,6 +11,7 @@
  * Returns 0 on success, -1 on error (err filled). */
 int bagit_write_manifests(struct remote *r, const char *bag_path,
                           const char *local_source,
+                          const char *archive_local,
                           char *err, size_t errlen);
 
 #endif

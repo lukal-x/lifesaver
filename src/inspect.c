@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "inspect.h"
+#include "archive.h"
 #include "snapshot.h"
 
 #include <stdarg.h>
@@ -185,6 +186,16 @@ int snapshot_files_print(struct remote *r, const char *base_path,
     if(!snap_path) {
         set_err(err, errlen, "out of memory");
         return -1;
+    }
+    int is_archive = 0;
+    if(archive_detect(r, snap_path, &is_archive, err, errlen) != 0) {
+        free(snap_path);
+        return -1;
+    }
+    if(is_archive) {
+        int arc = archive_list_snapshot(r, snap_path, out, err, errlen);
+        free(snap_path);
+        return arc;
     }
     char *data_path = snapshot_path_join(snap_path, "data");
     free(snap_path);

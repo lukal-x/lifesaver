@@ -96,7 +96,8 @@ static int sftp_write_file(LIBSSH2_SFTP *sftp, const char *path,
 }
 
 int bag_skeleton_create(LIBSSH2_SFTP *sftp, const char *bag_path,
-                        const char *bagging_date, char *err, size_t errlen)
+                        const char *bagging_date, int archive,
+                        char *err, size_t errlen)
 {
     if(libssh2_sftp_mkdir(sftp, bag_path,
                           LIBSSH2_SFTP_S_IRWXU | LIBSSH2_SFTP_S_IRGRP |
@@ -140,8 +141,10 @@ int bag_skeleton_create(LIBSSH2_SFTP *sftp, const char *bag_path,
     snprintf(info, sizeof(info),
              "Bag-Software-Agent: lifesaver\n"
              "Bagging-Date: %s\n"
+             "%s"
              "Payload-Oxum: 0.0\n",
-             bagging_date);
+             bagging_date,
+             archive ? "Lifesaver-Format: archive\n" : "");
     if(sftp_write_file(sftp, info_path, info, err, errlen) != 0) {
         rc = -1;
         goto out;
@@ -196,7 +199,7 @@ int snapshot_create(struct remote *r, const char *base_path,
     }
     char date[32];
     snapshot_bagging_date(when, date, sizeof(date));
-    int rc = bag_skeleton_create(r->sftp, bag_path, date, err, errlen);
+    int rc = bag_skeleton_create(r->sftp, bag_path, date, 0, err, errlen);
     free(bag_path);
     return rc;
 }

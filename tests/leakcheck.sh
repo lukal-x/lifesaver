@@ -161,4 +161,17 @@ run_ls prune --keep 1 "$DEST"
 [ ! -e "$T/dest/$S1" ] || { echo "leakcheck: prune did not delete old snapshot" >&2; exit 1; }
 [ -d "$T/dest/$S2" ] || { echo "leakcheck: prune deleted newest snapshot" >&2; exit 1; }
 
+ARCDEST="user1@127.0.0.1:$T/arcdest"
+run_ls backup --archive "$T/src" "$ARCDEST"
+run_ls list "$ARCDEST"
+ARCSNAP=$(cat "$OUT")
+run_ls verify "$ARCDEST" "$ARCSNAP"
+grep -q "snapshot $ARCSNAP: OK" "$OUT" || { echo "leakcheck: archive verify failed" >&2; exit 1; }
+run_ls list "$ARCDEST" "$ARCSNAP"
+grep -qx 'a.txt' "$OUT" || { echo "leakcheck: archive list failed" >&2; exit 1; }
+run_ls restore "$ARCDEST" "$ARCSNAP" "$T/out/arcwhole"
+[ "$(cat "$T/out/arcwhole/a.txt")" = "alpha changed" ] || { echo "leakcheck: archive whole restore failed" >&2; exit 1; }
+run_ls restore "$ARCDEST" "$ARCSNAP" "sub/b.txt" "$T/out/arcsingle"
+[ "$(cat "$T/out/arcsingle/sub/b.txt")" = "beta" ] || { echo "leakcheck: archive member restore failed" >&2; exit 1; }
+
 echo "leakcheck: OK"

@@ -172,8 +172,8 @@ static int rm_rf(const char *path)
  * symlinks to the local source files so bagit.py hashes exactly the payload
  * that was transferred (honoring rsync excludes and symlinks). */
 static int mirror_tree(struct remote *r, const char *remote_dir,
-                       const char *local_src_dir, const char *dst_dir,
-                       char *err, size_t errlen)
+                       const char *local_src_dir, const char *archive_local,
+                       const char *dst_dir, char *err, size_t errlen)
 {
     LIBSSH2_SFTP_HANDLE *dh = libssh2_sftp_opendir(r->sftp, remote_dir);
     if(!dh) {
@@ -224,10 +224,14 @@ static int mirror_tree(struct remote *r, const char *remote_dir,
                 rc = -1;
             }
             else
-                rc = mirror_tree(r, remote_child, src, dst, err, errlen);
+                rc = mirror_tree(r, remote_child, src, archive_local,
+                                 dst, err, errlen);
         }
         else {
-            if(symlink(src, dst) != 0) {
+            const char *target = src;
+            if(archive_local && strcmp(name, "archive.tar.zst") == 0)
+                target = archive_local;
+            if(symlink(target, dst) != 0) {
                 set_err(err, errlen, "cannot symlink %s: %s",
                         dst, strerror(errno));
                 rc = -1;
@@ -302,6 +306,7 @@ static void set_py_error(char *err, size_t errlen)
 
 int bagit_write_manifests(struct remote *r, const char *bag_path,
                           const char *local_source,
+                          const char *archive_local,
                           char *err, size_t errlen)
 {
     int rc = -1;
@@ -382,8 +387,8 @@ int bagit_write_manifests(struct remote *r, const char *bag_path,
         set_err(err, errlen, "out of memory");
         goto out;
     }
-    int mirror_rc = mirror_tree(r, remote_data, abs_source, tmp_data,
-                                err, errlen);
+    int mirror_rc = mirror_tree(r, remote_data, abs_source, archive_local,
+                                tmp_data, err, errlen);
     free(remote_data);
     if(mirror_rc != 0)
         goto out;

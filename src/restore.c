@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "restore.h"
+#include "archive.h"
 #include "snapshot.h"
 
 #include <errno.h>
@@ -275,6 +276,18 @@ int restore_snapshot(struct remote *r, const char *base_path,
         set_err(err, errlen, "out of memory");
         return -1;
     }
+    int is_archive = 0;
+    if(archive_detect(r, snap_path, &is_archive, err, errlen) != 0) {
+        free(snap_path);
+        return -1;
+    }
+    if(is_archive) {
+        int arc = ensure_local_dir(local_dir, err, errlen);
+        if(arc == 0)
+            arc = archive_restore_whole(r, snap_path, local_dir, err, errlen);
+        free(snap_path);
+        return arc;
+    }
     char *data_path = snapshot_path_join(snap_path, "data");
     free(snap_path);
     if(!data_path) {
@@ -384,7 +397,27 @@ int restore_snapshot_path(struct remote *r, const char *base_path,
         return -1;
 
     char *snap_path = snapshot_path_join(base_path, snapshot_name);
-    char *data_path = snap_path ? snapshot_path_join(snap_path, "data") : NULL;
+    if(!snap_path) {
+        free(rel);
+        set_err(err, errlen, "out of memory");
+        return -1;
+    }
+    int is_archive = 0;
+    if(archive_detect(r, snap_path, &is_archive, err, errlen) != 0) {
+        free(rel);
+        free(snap_path);
+        return -1;
+    }
+    if(is_archive) {
+        int arc = ensure_local_dir(local_dir, err, errlen);
+        if(arc == 0)
+            arc = archive_restore_path(r, snap_path, rel, local_dir,
+                                       err, errlen);
+        free(rel);
+        free(snap_path);
+        return arc;
+    }
+    char *data_path = snapshot_path_join(snap_path, "data");
     free(snap_path);
     char *remote_path = data_path ? path_join(data_path, rel) : NULL;
     char *local_target = path_join(local_dir, rel);
