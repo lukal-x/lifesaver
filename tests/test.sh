@@ -665,4 +665,17 @@ if [ "$ACLOK" = 1 ]; then
 fi
 validate_bag "$T/xdest/$XSNAP"
 
+# --- Bandwidth limit option ---
+BWDEST="user1@127.0.0.1:$T/bwdest"
+run_ok backup --dry-run --bwlimit 50 "$T/hlsrc" "$BWDEST"
+grep -q '^bwlimit  50 KB/s$' "$OUT" || fail "dry-run bwlimit line: $(cat "$OUT")"
+grep -q '^transfer  other.txt$' "$OUT" || fail "dry-run bwlimit transfer missing: $(cat "$OUT")"
+[ ! -e "$T/bwdest" ] || fail "bwlimit dry-run created destination"
+run_ok backup --bwlimit=50000 "$T/hlsrc" "$BWDEST"
+run_ok list "$BWDEST"
+BWSNAP=$(cat "$OUT")
+validate_bag "$T/bwdest/$BWSNAP"
+run_ok verify "$BWDEST" "$BWSNAP"
+grep -q "snapshot $BWSNAP: OK" "$OUT" || fail "bwlimit verify failed: $(cat "$OUT")"
+
 echo "test: OK"

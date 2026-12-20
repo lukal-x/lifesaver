@@ -320,6 +320,10 @@ static int run_rsync(const struct dest *d, const char *src_arg,
             argv[ac++] = (char *)filters->exclude_from[i];
         }
     }
+    if(filters && filters->bwlimit) {
+        argv[ac++] = "--bwlimit";
+        argv[ac++] = (char *)filters->bwlimit;
+    }
     if(dry_run)
         argv[ac++] = "--dry-run";
     if(link_opt)
@@ -542,8 +546,11 @@ int transfer_preview(struct remote *r, const struct dest *d,
         tail_error(err, errlen, out1 ? out1 : "");
         rc = -1;
     }
-    if(rc == 0)
+    if(rc == 0) {
+        if(filters && filters->bwlimit)
+            fprintf(out, "bwlimit  %s KB/s\n", filters->bwlimit);
         print_itemized(out1, 0, out);
+    }
     free(out1);
 
     if(rc == 0 && prev_abs) {

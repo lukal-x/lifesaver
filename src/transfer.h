@@ -17,6 +17,7 @@ struct transfer_filters {
     size_t exclude_count;
     const char *const *exclude_from;
     size_t exclude_from_count;
+    const char *bwlimit;
 };
 
 /* Populate bag_path/data from local_root with one rsync command over ssh.

@@ -20,7 +20,7 @@ static int usage(void)
 {
     fprintf(stderr,
             "usage:\n"
-            "  lifesaver backup  [--dry-run] [--exclude PAT]... [--exclude-from FILE] <dir> <user@host:path>\n"
+            "  lifesaver backup  [--dry-run] [--exclude PAT]... [--exclude-from FILE] [--bwlimit KB/s] <dir> <user@host:path>\n"
             "  lifesaver restore <user@host:path> <snapshot> <dir>\n"
             "  lifesaver restore <user@host:path> <snapshot> <path> <dir>\n"
             "  lifesaver list    <user@host:path> [snapshot]\n"
@@ -71,6 +71,7 @@ int main(int argc, char **argv)
         size_t n_exclude = 0;
         const char *exclude_from_list[64];
         size_t n_exclude_from = 0;
+        const char *bwlimit = NULL;
         for(int i = 2; i < argc; i++) {
             if(strcmp(argv[i], "--dry-run") == 0 ||
                strcmp(argv[i], "-n") == 0)
@@ -95,6 +96,14 @@ int main(int argc, char **argv)
                     return usage();
                 exclude_from_list[n_exclude_from++] = argv[i] + 15;
             }
+            else if(strcmp(argv[i], "--bwlimit") == 0) {
+                if(i + 1 >= argc)
+                    return usage();
+                bwlimit = argv[++i];
+            }
+            else if(strncmp(argv[i], "--bwlimit=", 10) == 0) {
+                bwlimit = argv[i] + 10;
+            }
             else if(!src_arg)
                 src_arg = argv[i];
             else if(!dest_arg)
@@ -104,11 +113,16 @@ int main(int argc, char **argv)
         }
         if(!src_arg || !dest_arg)
             return usage();
+        if(bwlimit && !*bwlimit) {
+            fprintf(stderr, "lifesaver: invalid --bwlimit value\n");
+            return 2;
+        }
         struct transfer_filters filters = {
             .exclude = exclude_list,
             .exclude_count = n_exclude,
             .exclude_from = exclude_from_list,
             .exclude_from_count = n_exclude_from,
+            .bwlimit = bwlimit,
         };
         struct dest d;
         if(parse_or_report(dest_arg, &d) != 0)
