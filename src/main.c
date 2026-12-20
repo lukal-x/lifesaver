@@ -16,7 +16,7 @@ static int usage(void)
 {
     fprintf(stderr,
             "usage:\n"
-            "  lifesaver backup  <dir> <user@host:path>   take a snapshot\n"
+            "  lifesaver backup  [--dry-run] <dir> <user@host:path>\n"
             "  lifesaver restore <user@host:path> <snapshot> <dir>\n"
             "  lifesaver restore <user@host:path> <snapshot> <path> <dir>\n"
             "  lifesaver list    <user@host:path> [snapshot]\n"
@@ -42,10 +42,24 @@ int main(int argc, char **argv)
         return usage();
 
     if(strcmp(argv[1], "backup") == 0) {
-        if(argc != 4)
+        int dry_run = 0;
+        const char *src_arg = NULL;
+        const char *dest_arg = NULL;
+        for(int i = 2; i < argc; i++) {
+            if(strcmp(argv[i], "--dry-run") == 0 ||
+               strcmp(argv[i], "-n") == 0)
+                dry_run = 1;
+            else if(!src_arg)
+                src_arg = argv[i];
+            else if(!dest_arg)
+                dest_arg = argv[i];
+            else
+                return usage();
+        }
+        if(!src_arg || !dest_arg)
             return usage();
         struct dest d;
-        if(parse_or_report(argv[3], &d) != 0)
+        if(parse_or_report(dest_arg, &d) != 0)
             return 2;
         char err[512];
         struct remote r;
@@ -53,6 +67,36 @@ int main(int argc, char **argv)
             fprintf(stderr, "lifesaver: %s\n", err);
             dest_free(&d);
             return 1;
+        }
+        if(dry_run) {
+            char prev_name[512];
+            int has_prev = snapshot_find_previous(r.sftp, d.path, NULL,
+                                                  prev_name,
+                                                  sizeof(prev_name));
+            if(has_prev < 0) {
+                fprintf(stderr, "lifesaver: cannot list destination %s\n",
+                        d.path);
+                remote_close(&r);
+                dest_free(&d);
+                return 1;
+            }
+            char *prev_path = has_prev > 0
+                                ? snapshot_path_join(d.path, prev_name)
+                                : NULL;
+            if(has_prev > 0 && !prev_path) {
+                fprintf(stderr, "lifesaver: out of memory\n");
+                remote_close(&r);
+                dest_free(&d);
+                return 1;
+            }
+            int rc = transfer_preview(&r, &d, src_arg, d.path, prev_path,
+                                      stdout, err, sizeof(err));
+            if(rc != 0)
+                fprintf(stderr, "lifesaver: %s\n", err);
+            free(prev_path);
+            remote_close(&r);
+            dest_free(&d);
+            return rc == 0 ? 0 : 1;
         }
 
         time_t now = time(NULL);
@@ -107,13 +151,13 @@ int main(int argc, char **argv)
         struct transfer_stats stats;
         memset(&stats, 0, sizeof(stats));
         if(rc == 0) {
-            rc = transfer_tree(&r, &d, argv[2], tmp_path, prev_path,
+            rc = transfer_tree(&r, &d, src_arg, tmp_path, prev_path,
                                &stats, err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
         }
         if(rc == 0) {
-            rc = bagit_write_manifests(&r, tmp_path, argv[2],
+            rc = bagit_write_manifests(&r, tmp_path, src_arg,
                                        err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);

@@ -2,6 +2,7 @@
 #define LIFESAVER_TRANSFER_H
 
 #include <stddef.h>
+#include <stdio.h>
 #include "ssh.h"
 
 struct transfer_stats {
@@ -19,5 +20,13 @@ int transfer_tree(struct remote *r, const struct dest *d,
                   const char *local_root, const char *bag_path,
                   const char *prev_bag_path,
                   struct transfer_stats *stats, char *err, size_t errlen);
+
+/* Dry-run preview: run rsync --dry-run --itemize-changes (-ii) without
+ * writing to the destination, printing readable transfer/hardlink/delete
+ * actions to out. Returns 0 on success, -1 on error (err filled). */
+int transfer_preview(struct remote *r, const struct dest *d,
+                     const char *local_root, const char *base_path,
+                     const char *prev_bag_path, FILE *out,
+                     char *err, size_t errlen);
 
 #endif

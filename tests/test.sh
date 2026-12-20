@@ -177,6 +177,33 @@ MIN=$(ls "$T/dest" | sort | head -n 1)
 [ -z "$(ls -a "$T/dest" | grep '^\.tmp-' || true)" ] || fail "temp dir left after backup 2"
 validate_bag "$T/dest/$S2"
 
+# --- Dry-run shows changes without writing ---
+BEFORE=$(ls -a "$T/dest" | sort)
+run_ok backup --dry-run "$T/src" "$DEST"
+grep -q '^hardlink  a.txt$' "$OUT" || fail "dry-run missing hardlink a.txt: $(cat "$OUT")"
+grep -q '^hardlink  sub/b.txt$' "$OUT" || fail "dry-run missing hardlink sub/b.txt: $(cat "$OUT")"
+if grep -q '^transfer  ' "$OUT"; then fail "dry-run showed unexpected transfer: $(cat "$OUT")"; fi
+if grep -q '^delete ' "$OUT"; then fail "dry-run showed unexpected delete: $(cat "$OUT")"; fi
+[ "$BEFORE" = "$(ls -a "$T/dest" | sort)" ] || fail "dry-run changed destination"
+
+NEWDEST="user1@127.0.0.1:$T/drynew"
+run_ok backup --dry-run "$T/src" "$NEWDEST"
+grep -q '^transfer  a.txt$' "$OUT" || fail "dry-run new dest missing transfer a.txt: $(cat "$OUT")"
+grep -q '^transfer  sub/b.txt$' "$OUT" || fail "dry-run new dest missing transfer sub/b.txt: $(cat "$OUT")"
+[ ! -e "$T/drynew" ] || fail "dry-run created destination base"
+
+sleep 1
+printf 'dry run changed\n' > "$T/src/a.txt"
+rm "$T/src/new.txt"
+printf 'dry added\n' > "$T/src/drynew.txt"
+BEFORE=$(ls -a "$T/dest" | sort)
+run_ok backup --dry-run "$T/src" "$DEST"
+grep -q '^transfer  a.txt$' "$OUT" || fail "dry-run missing transfer a.txt: $(cat "$OUT")"
+grep -q '^transfer  drynew.txt$' "$OUT" || fail "dry-run missing transfer drynew.txt: $(cat "$OUT")"
+grep -q '^delete    new.txt$' "$OUT" || fail "dry-run missing delete new.txt: $(cat "$OUT")"
+grep -q '^hardlink  sub/b.txt$' "$OUT" || fail "dry-run missing hardlink sub/b.txt: $(cat "$OUT")"
+[ "$BEFORE" = "$(ls -a "$T/dest" | sort)" ] || fail "dry-run after edit changed destination"
+
 # --- Hardlinks, changed-only upload, deletions ---
 [ "$(stat -c '%i' "$T/dest/$S1/data/a.txt")" = "$(stat -c '%i' "$T/dest/$S2/data/a.txt")" ] || fail "a.txt not hardlinked"
 [ "$(stat -c '%i' "$T/dest/$S1/data/sub/b.txt")" = "$(stat -c '%i' "$T/dest/$S2/data/sub/b.txt")" ] || fail "sub/b.txt not hardlinked"
