@@ -965,4 +965,69 @@ tar -xf "$T/out/job-export.tar" -C "$T/out/exp_job"
 run_fail export-tar "$EXPDEST" "$EXPSNAP" "$T/out/bad-export.tar" "nope.txt"
 [ ! -e "$T/out/bad-export.tar" ] || fail "failed export left output file"
 
+# --- Delete and rename a named snapshot ---
+mkdir -p "$T/opssrc/sub"
+printf 'one\n' > "$T/opssrc/keep.txt"
+printf 'two\n' > "$T/opssrc/sub/file.txt"
+OPSDEST="user1@127.0.0.1:$T/opsdest"
+run_ok backup "$T/opssrc" "$OPSDEST"
+sleep 1
+printf 'changed\n' > "$T/opssrc/keep.txt"
+run_ok backup "$T/opssrc" "$OPSDEST"
+sleep 1
+printf 'new\n' > "$T/opssrc/new.txt"
+run_ok backup "$T/opssrc" "$OPSDEST"
+run_ok list "$OPSDEST"
+O3=$(sed -n '1p' "$OUT")
+O2=$(sed -n '2p' "$OUT")
+O1=$(sed -n '3p' "$OUT")
+INO_BEFORE=$(stat -c '%i' "$T/opsdest/$O2/data/sub/file.txt")
+
+run_ok delete "$OPSDEST" "$O1" --dry-run
+grep -q "would delete $O1" "$OUT" || fail "delete dry-run output: $(cat "$OUT")"
+[ -d "$T/opsdest/$O1" ] || fail "delete dry-run removed snapshot"
+
+run_fail delete "$OPSDEST" "$O3"
+grep -qi 'refusing to delete newest' "$ERR" || fail "delete newest guard: $(cat "$ERR")"
+[ -d "$T/opsdest/$O3" ] || fail "refused delete removed newest"
+
+run_ok delete "$OPSDEST" "$O1"
+grep -q "deleted $O1" "$OUT" || fail "delete output: $(cat "$OUT")"
+[ ! -e "$T/opsdest/$O1" ] || fail "delete kept snapshot"
+[ -f "$T/opsdest/$O2/data/sub/file.txt" ] || fail "delete damaged sibling snapshot"
+[ "$(stat -c '%i' "$T/opsdest/$O2/data/sub/file.txt")" = "$INO_BEFORE" ] || fail "delete changed sibling inode"
+validate_bag "$T/opsdest/$O2"
+run_ok verify "$OPSDEST" "$O2"
+grep -q "snapshot $O2: OK" "$OUT" || fail "verify after delete: $(cat "$OUT")"
+
+run_ok delete "$OPSDEST" "$O3" --force
+[ ! -e "$T/opsdest/$O3" ] || fail "force delete kept newest"
+run_ok list "$OPSDEST"
+[ "$(cat "$OUT")" = "$O2" ] || fail "list after delete: $(cat "$OUT")"
+
+run_ok rename "$OPSDEST" "$O2" "kept-snapshot"
+grep -q "renamed $O2 -> kept-snapshot" "$OUT" || fail "rename output: $(cat "$OUT")"
+[ ! -e "$T/opsdest/$O2" ] || fail "rename kept old name"
+[ -d "$T/opsdest/kept-snapshot" ] || fail "rename missing new name"
+validate_bag "$T/opsdest/kept-snapshot"
+run_ok list "$OPSDEST"
+[ "$(cat "$OUT")" = "kept-snapshot" ] || fail "renamed snapshot not listed: $(cat "$OUT")"
+run_ok verify "$OPSDEST" "kept-snapshot"
+grep -q "snapshot kept-snapshot: OK" "$OUT" || fail "verify renamed snapshot: $(cat "$OUT")"
+run_ok restore "$OPSDEST" "kept-snapshot" "$T/out/opsrestore"
+[ "$(cat "$T/out/opsrestore/keep.txt")" = "changed" ] || fail "restore renamed snapshot"
+
+run_fail rename "$OPSDEST" "kept-snapshot" "../bad"
+[ -d "$T/opsdest/kept-snapshot" ] || fail "unsafe rename changed snapshot"
+run_fail rename "$OPSDEST" "missing" "newname"
+run_fail delete "$OPSDEST" "missing"
+run_fail delete "$OPSDEST" "kept-snapshot"
+[ -d "$T/opsdest/kept-snapshot" ] || fail "delete without force removed sole newest"
+
+run_ok -c "$CFG" rename photos "$J2" "job-renamed"
+run_ok -c "$CFG" list photos
+[ "$(cat "$OUT")" = "job-renamed" ] || fail "job rename list: $(cat "$OUT")"
+run_ok -c "$CFG" delete photos "job-renamed" --force
+[ ! -e "$T/cfgdest/job-renamed" ] || fail "job delete kept snapshot"
+
 echo "test: OK"

@@ -542,7 +542,7 @@ static int parse_oxum_digits(const char *s, unsigned long long *v)
 
 static int verify_impl(struct vctx *c, FILE *out)
 {
-    if(!snapshot_name_is_valid(c->snapshot_name)) {
+    if(!snapshot_ref_is_valid(c->snapshot_name)) {
         v_failf(c, "invalid snapshot name: %s", c->snapshot_name);
         return -1;
     }

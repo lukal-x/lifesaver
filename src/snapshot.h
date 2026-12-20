@@ -9,6 +9,8 @@ void snapshot_name(time_t when, char *buf, size_t buflen);
 void snapshot_bagging_date(time_t when, char *buf, size_t buflen);
 /* True if name looks like a dated snapshot directory name. */
 int snapshot_name_is_valid(const char *name);
+/* True if name is a safe snapshot reference (dated or renamed). */
+int snapshot_ref_is_valid(const char *name);
 /* Allocate "<base_path>/<name>" (trailing slash on base is collapsed). */
 char *snapshot_path_join(const char *base_path, const char *name);
 /* Create a BagIt skeleton (bagit.txt, bag-info.txt, data/) at bag_path via

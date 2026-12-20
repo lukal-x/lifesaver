@@ -284,6 +284,20 @@ int snapshot_remove_tree(LIBSSH2_SFTP *sftp, const char *path,
     return 0;
 }
 
+int snapshot_ref_is_valid(const char *name)
+{
+    if(!name || !*name || strlen(name) > 255 || name[0] == '.')
+        return 0;
+    for(const char *p = name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if(!isalnum(c) && c != '.' && c != '_' && c != '-')
+            return 0;
+    }
+    if(strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return 0;
+    return 1;
+}
+
 int snapshot_name_is_valid(const char *name)
 {
     if(strlen(name) < 10)

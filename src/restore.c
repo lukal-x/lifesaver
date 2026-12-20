@@ -267,7 +267,7 @@ int restore_snapshot(struct remote *r, const char *base_path,
                      const char *snapshot_name, const char *local_dir,
                      char *err, size_t errlen)
 {
-    if(!snapshot_name_is_valid(snapshot_name)) {
+    if(!snapshot_ref_is_valid(snapshot_name)) {
         set_err(err, errlen, "invalid snapshot name: %s", snapshot_name);
         return -1;
     }
@@ -389,7 +389,7 @@ int restore_snapshot_path(struct remote *r, const char *base_path,
                           const char *local_dir,
                           char *err, size_t errlen)
 {
-    if(!snapshot_name_is_valid(snapshot_name)) {
+    if(!snapshot_ref_is_valid(snapshot_name)) {
         set_err(err, errlen, "invalid snapshot name: %s", snapshot_name);
         return -1;
     }

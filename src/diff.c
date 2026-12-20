@@ -307,7 +307,7 @@ static int load_remote_manifest(struct remote *r, const char *base_path,
                                 const char *snapshot_name, struct mmap *m,
                                 char *err, size_t errlen)
 {
-    if(!snapshot_name_is_valid(snapshot_name)) {
+    if(!snapshot_ref_is_valid(snapshot_name)) {
         set_err(err, errlen, "invalid snapshot name: %s", snapshot_name);
         return -1;
     }

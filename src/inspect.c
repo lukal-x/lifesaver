@@ -98,7 +98,7 @@ int snapshots_print(struct remote *r, const char *base_path, FILE *out,
             break;
         }
         name[sizeof(name) - 1] = '\0';
-        if(!snapshot_name_is_valid(name))
+        if(!snapshot_ref_is_valid(name))
             continue;
         if((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
            !LIBSSH2_SFTP_S_ISDIR(attrs.permissions))
@@ -178,7 +178,7 @@ int snapshot_files_print(struct remote *r, const char *base_path,
                          const char *snapshot_name, FILE *out,
                          char *err, size_t errlen)
 {
-    if(!snapshot_name_is_valid(snapshot_name)) {
+    if(!snapshot_ref_is_valid(snapshot_name)) {
         set_err(err, errlen, "invalid snapshot name: %s", snapshot_name);
         return -1;
     }

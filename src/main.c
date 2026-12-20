@@ -18,6 +18,7 @@
 #include "prune.h"
 #include "restore.h"
 #include "snapshot.h"
+#include "snapops.h"
 #include "ssh.h"
 #include "transfer.h"
 #include "verify.h"
@@ -34,6 +35,8 @@ static int usage(void)
             "  lifesaver diff    <user@host:path> <snap1> <snap2>\n"
             "  lifesaver diff    <dir> <user@host:path> <snapshot>\n"
             "  lifesaver prune   <user@host:path> [--keep N | --strategy STR] [--dry-run]\n"
+            "  lifesaver delete  <user@host:path> <snapshot> [--dry-run] [--force]\n"
+            "  lifesaver rename  <user@host:path> <snapshot> <new-snapshot>\n"
             "  lifesaver [-c FILE] jobs              list configured backup jobs\n"
             "  lifesaver [-c FILE] configtest        validate config file\n"
             "  lifesaver verify  <user@host:path> <snapshot>\n");
@@ -893,6 +896,75 @@ int main(int argc, char **argv)
         int rc = export_tar(&r, d.path, argv[3], argv[4],
                             &argv[5], (size_t)(argc - 5),
                             err, sizeof(err));
+        if(rc != 0)
+            fprintf(stderr, "lifesaver: %s\n", err);
+        remote_close(&r);
+        dest_free(&d);
+        return rc == 0 ? 0 : 1;
+    }
+    if(strcmp(argv[1], "delete") == 0 || strcmp(argv[1], "rm") == 0) {
+        int dry_run = 0;
+        int force = 0;
+        const char *dest_arg = NULL;
+        const char *snap_arg = NULL;
+        for(int i = 2; i < argc; i++) {
+            if(strcmp(argv[i], "--dry-run") == 0 ||
+               strcmp(argv[i], "-n") == 0)
+                dry_run = 1;
+            else if(strcmp(argv[i], "--force") == 0 ||
+                    strcmp(argv[i], "-f") == 0 ||
+                    strcmp(argv[i], "--yes") == 0)
+                force = 1;
+            else if(!dest_arg)
+                dest_arg = argv[i];
+            else if(!snap_arg)
+                snap_arg = argv[i];
+            else
+                return usage();
+        }
+        if(!dest_arg || !snap_arg)
+            return usage();
+        char dest_spec[4096];
+        if(resolve_dest_spec(config_path, dest_arg, dest_spec,
+                             sizeof(dest_spec)) != 0)
+            return 1;
+        struct dest d;
+        if(parse_or_report(dest_spec, &d) != 0)
+            return 2;
+        char err[512];
+        struct remote r;
+        if(remote_open(&d, &r, err, sizeof(err)) != 0) {
+            fprintf(stderr, "lifesaver: %s\n", err);
+            dest_free(&d);
+            return 1;
+        }
+        int rc = delete_snapshot(&r, d.path, snap_arg, force, dry_run,
+                                 stdout, err, sizeof(err));
+        if(rc != 0)
+            fprintf(stderr, "lifesaver: %s\n", err);
+        remote_close(&r);
+        dest_free(&d);
+        return rc == 0 ? 0 : 1;
+    }
+    if(strcmp(argv[1], "rename") == 0 || strcmp(argv[1], "mv") == 0) {
+        if(argc != 5)
+            return usage();
+        char dest_spec[4096];
+        if(resolve_dest_spec(config_path, argv[2], dest_spec,
+                             sizeof(dest_spec)) != 0)
+            return 1;
+        struct dest d;
+        if(parse_or_report(dest_spec, &d) != 0)
+            return 2;
+        char err[512];
+        struct remote r;
+        if(remote_open(&d, &r, err, sizeof(err)) != 0) {
+            fprintf(stderr, "lifesaver: %s\n", err);
+            dest_free(&d);
+            return 1;
+        }
+        int rc = rename_snapshot(&r, d.path, argv[3], argv[4],
+                                 stdout, err, sizeof(err));
         if(rc != 0)
             fprintf(stderr, "lifesaver: %s\n", err);
         remote_close(&r);

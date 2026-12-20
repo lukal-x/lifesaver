@@ -180,4 +180,9 @@ mkdir -p "$T/out/exp"
 tar -xf "$T/out/export.tar" -C "$T/out/exp"
 [ "$(cat "$T/out/exp/a.txt")" = "alpha changed" ] || { echo "leakcheck: export-tar content failed" >&2; exit 1; }
 
+run_ls rename "$DEST" "$S2" "kept-snap"
+[ -d "$T/dest/kept-snap" ] || { echo "leakcheck: rename failed" >&2; exit 1; }
+run_ls delete "$DEST" "kept-snap" --force
+[ ! -e "$T/dest/kept-snap" ] || { echo "leakcheck: delete failed" >&2; exit 1; }
+
 echo "leakcheck: OK"
