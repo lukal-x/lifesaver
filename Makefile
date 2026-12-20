@@ -1,0 +1,35 @@
+CC      ?= cc
+CFLAGS  ?= -O2 -g -Wall -Wextra -std=c11
+PYINC   := $(shell python3-config --includes)
+PYLIB   := $(shell python3-config --ldflags --embed)
+
+BUILD   := build
+LIBSSH2 := $(BUILD)/libssh2
+LIBRSYNC:= $(BUILD)/librsync
+LIBSSH2_A := $(LIBSSH2)/src/libssh2.a
+LIBRSYNC_A:= $(LIBRSYNC)/librsync.a
+BIN     := $(BUILD)/lifesaver
+
+all: $(BIN)
+
+$(LIBSSH2_A):
+	cmake -S vendor/libssh2 -B $(LIBSSH2) -DCMAKE_BUILD_TYPE=Release \
+		-DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF \
+		-DCRYPTO_BACKEND=OpenSSL -DENABLE_ZLIB_COMPRESSION=ON
+	cmake --build $(LIBSSH2) --parallel
+
+$(LIBRSYNC_A):
+	cmake -S vendor/librsync -B $(LIBRSYNC) -DCMAKE_BUILD_TYPE=Release \
+		-DBUILD_SHARED_LIBS=OFF -DBUILD_RDIFF=OFF
+	cmake --build $(LIBRSYNC) --parallel
+
+$(BIN): src/main.c $(LIBSSH2_A) $(LIBRSYNC_A)
+	$(CC) $(CFLAGS) $(PYINC) -Ivendor/libssh2/include -Ivendor/librsync/src \
+		-o $@ src/main.c \
+		$(LIBSSH2_A) $(LIBRSYNC_A) \
+		$(PYLIB) -lssl -lcrypto -lz
+
+clean:
+	rm -rf $(BUILD)
+
+.PHONY: all clean
