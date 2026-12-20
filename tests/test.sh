@@ -590,4 +590,79 @@ run_ok restore "$EXDEST" "$EXSNAP" "$T/out/exrestore"
 [ "$(cat "$T/out/exrestore/keep.txt")" = "keep" ] || fail "exclude restore keep.txt wrong"
 [ ! -e "$T/out/exrestore/drop.tmp" ] || fail "exclude restore included excluded file"
 
+# --- Hardlinks within one backup ---
+mkdir -p "$T/hlsrc"
+printf 'shared\n' > "$T/hlsrc/orig.txt"
+ln "$T/hlsrc/orig.txt" "$T/hlsrc/same1.txt"
+ln "$T/hlsrc/orig.txt" "$T/hlsrc/same2.txt"
+printf 'other\n' > "$T/hlsrc/other.txt"
+HLDEST="user1@127.0.0.1:$T/hldest"
+run_ok backup "$T/hlsrc" "$HLDEST"
+run_ok list "$HLDEST"
+HLSNAP=$(cat "$OUT")
+I1=$(stat -c '%i' "$T/hldest/$HLSNAP/data/orig.txt")
+I2=$(stat -c '%i' "$T/hldest/$HLSNAP/data/same1.txt")
+I3=$(stat -c '%i' "$T/hldest/$HLSNAP/data/same2.txt")
+[ "$I1" = "$I2" ] && [ "$I2" = "$I3" ] || fail "hardlinks within snapshot not preserved"
+[ "$I1" != "$(stat -c '%i' "$T/hldest/$HLSNAP/data/other.txt")" ] || fail "distinct files wrongly linked"
+[ "$(stat -c '%h' "$T/hldest/$HLSNAP/data/orig.txt")" -ge 3 ] || fail "hardlink count wrong"
+validate_bag "$T/hldest/$HLSNAP"
+
+# --- Sparse file preservation ---
+mkdir -p "$T/sparsesrc"
+python3 - "$T/sparsesrc/sparse.bin" <<'PY'
+import sys
+size = 4 * 1024 * 1024
+with open(sys.argv[1], 'wb') as f:
+    f.truncate(size)
+    f.seek(size - 16)
+    f.write(b'sparse tail data')
+PY
+SPARSEDEST="user1@127.0.0.1:$T/sparsedest"
+run_ok backup "$T/sparsesrc" "$SPARSEDEST"
+run_ok list "$SPARSEDEST"
+SPSNAP=$(cat "$OUT")
+SRC_SIZE=$(stat -c '%s' "$T/sparsesrc/sparse.bin")
+DST_SIZE=$(stat -c '%s' "$T/sparsedest/$SPSNAP/data/sparse.bin")
+DST_BLOCKS=$(stat -c '%b' "$T/sparsedest/$SPSNAP/data/sparse.bin")
+[ "$DST_SIZE" = "$SRC_SIZE" ] || fail "sparse file size changed"
+[ "$DST_BLOCKS" -lt "$((SRC_SIZE / 512 / 2))" ] || fail "sparse file not preserved: blocks=$DST_BLOCKS size=$DST_SIZE"
+cmp "$T/sparsesrc/sparse.bin" "$T/sparsedest/$SPSNAP/data/sparse.bin" || fail "sparse file content differs"
+validate_bag "$T/sparsedest/$SPSNAP"
+
+# --- xattrs and ACLs when source/destination support them ---
+mkdir -p "$T/xsrc"
+printf 'meta\n' > "$T/xsrc/meta.txt"
+XOK=0
+if python3 - "$T/xsrc/meta.txt" <<'PY'
+import os, sys
+os.setxattr(sys.argv[1], 'user.lifesaver', b'hello')
+PY
+then
+    XOK=1
+fi
+ACLOK=0
+if command -v setfacl >/dev/null 2>&1; then
+    if setfacl -m u:root:r-- "$T/xsrc/meta.txt" 2>/dev/null; then
+        ACLOK=1
+    fi
+fi
+XDEST="user1@127.0.0.1:$T/xdest"
+run_ok backup "$T/xsrc" "$XDEST"
+run_ok list "$XDEST"
+XSNAP=$(cat "$OUT")
+if [ "$XOK" = 1 ]; then
+    if ! python3 - "$T/xdest/$XSNAP/data/meta.txt" <<'PY'
+import os, sys
+assert os.getxattr(sys.argv[1], 'user.lifesaver') == b'hello'
+PY
+    then
+        fail "xattr not preserved"
+    fi
+fi
+if [ "$ACLOK" = 1 ]; then
+    getfacl -p "$T/xdest/$XSNAP/data/meta.txt" | grep -q '^user:root:r--' || fail "ACL not preserved"
+fi
+validate_bag "$T/xdest/$XSNAP"
+
 echo "test: OK"

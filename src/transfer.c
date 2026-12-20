@@ -299,6 +299,15 @@ static int run_rsync(const struct dest *d, const char *src_arg,
     argv[ac++] = "--human-readable";
     argv[ac++] = "--delete";
     argv[ac++] = "--compress";
+    /* from the reference: rsync/rsync.1.md --hard-links (1622), --acls (1726),
+     * --xattrs (1735), --sparse (2113) and --numeric-ids. ACL/xattrs are
+     * skipped in --dry-run because rsync's generator tries to open not-yet-
+     * created destination dirs when applying xattr filter checks (inference). */
+    argv[ac++] = "--sparse";
+    if(!dry_run) {
+        argv[ac++] = "--acls";
+        argv[ac++] = "--xattrs";
+    }
     /* from the reference: rsync-time-backup/rsync_tmbackup.sh:571 --exclude-from
      * and rsync.1.md --exclude/--exclude-from filter options. */
     if(filters) {
