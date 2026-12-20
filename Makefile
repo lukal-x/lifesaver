@@ -10,6 +10,8 @@ LIBSSH2_A := $(LIBSSH2)/src/libssh2.a
 LIBRSYNC_A:= $(LIBRSYNC)/librsync.a
 BIN     := $(BUILD)/lifesaver
 
+SRCS    := $(wildcard src/*.c)
+
 all: $(BIN)
 
 $(LIBSSH2_A):
@@ -23,9 +25,9 @@ $(LIBRSYNC_A):
 		-DBUILD_SHARED_LIBS=OFF -DBUILD_RDIFF=OFF
 	cmake --build $(LIBRSYNC) --parallel
 
-$(BIN): src/main.c $(LIBSSH2_A) $(LIBRSYNC_A)
+$(BIN): $(SRCS) src/ssh.h $(LIBSSH2_A) $(LIBRSYNC_A)
 	$(CC) $(CFLAGS) $(PYINC) -Ivendor/libssh2/include -Ivendor/librsync/src \
-		-o $@ src/main.c \
+		-o $@ $(SRCS) \
 		$(LIBSSH2_A) $(LIBRSYNC_A) \
 		$(PYLIB) -lssl -lcrypto -lz
 
