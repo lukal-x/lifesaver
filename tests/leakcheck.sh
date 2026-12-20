@@ -131,6 +131,9 @@ grep -qx 'a.txt' "$OUT" || { echo "leakcheck: missing a.txt in list" >&2; exit 1
 grep -qx 'sub/b.txt' "$OUT" || { echo "leakcheck: missing sub/b.txt in list" >&2; exit 1; }
 [ "$(head -n 1 "$OUT")" = "a.txt" ] || { echo "leakcheck: list not sorted" >&2; exit 1; }
 
+run_ls verify "$DEST" "$S1"
+grep -q "snapshot $S1: OK" "$OUT" || { echo "leakcheck: verify failed" >&2; exit 1; }
+
 run_ls restore "$DEST" "$S1" "$T/out/whole"
 [ "$(cat "$T/out/whole/a.txt")" = "alpha" ] || { echo "leakcheck: bad whole restore a.txt" >&2; exit 1; }
 [ "$(cat "$T/out/whole/sub/b.txt")" = "beta" ] || { echo "leakcheck: bad whole restore sub/b.txt" >&2; exit 1; }

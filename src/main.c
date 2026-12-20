@@ -10,6 +10,7 @@
 #include "snapshot.h"
 #include "ssh.h"
 #include "transfer.h"
+#include "verify.h"
 
 static int usage(void)
 {
@@ -199,9 +200,20 @@ int main(int argc, char **argv)
         struct dest d;
         if(parse_or_report(argv[2], &d) != 0)
             return 2;
+        char err[512];
+        struct remote r;
+        if(remote_open(&d, &r, err, sizeof(err)) != 0) {
+            fprintf(stderr, "lifesaver: %s\n", err);
+            dest_free(&d);
+            return 1;
+        }
+        int rc = verify_snapshot(&r, d.path, argv[3], stdout,
+                                 err, sizeof(err));
+        if(rc != 0)
+            fprintf(stderr, "lifesaver: %s\n", err);
+        remote_close(&r);
         dest_free(&d);
-        fprintf(stderr, "lifesaver: verify not implemented yet\n");
-        return 1;
+        return rc == 0 ? 0 : 1;
     }
     return usage();
 }

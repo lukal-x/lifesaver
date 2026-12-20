@@ -255,6 +255,56 @@ run_ok restore "$DEST" "$S3" "link.txt" "$T/out/symsingle"
 [ -L "$T/out/symsingle/link.txt" ] || fail "single symlink not restored as symlink"
 [ "$(readlink "$T/out/symsingle/link.txt")" = "file.txt" ] || fail "single symlink target wrong"
 
+# --- Verify snapshot ---
+run_ok verify "$DEST" "$S1"
+case "$(cat "$OUT")" in
+    *"snapshot $S1: OK"*) ;;
+    *) fail "verify S1 output: $(cat "$OUT")" ;;
+esac
+run_ok verify "$DEST" "$S2"
+run_ok verify "$DEST" "$S3"
+
+CDEST="user1@127.0.0.1:$T/corrupt"
+mkdir -p "$T/corrupt"
+cp -a "$T/dest/$S1" "$T/corrupt/$S1"
+run_ok verify "$CDEST" "$S1"
+
+# payload checksum mismatch
+printf 'x' >> "$T/corrupt/$S1/data/a.txt"
+run_fail verify "$CDEST" "$S1"
+grep -qi 'checksum mismatch' "$ERR" || fail "verify mismatch error: $(cat "$ERR")"
+rm -rf "$T/corrupt/$S1"
+cp -a "$T/dest/$S1" "$T/corrupt/$S1"
+
+# missing payload file
+rm "$T/corrupt/$S1/data/a.txt"
+run_fail verify "$CDEST" "$S1"
+grep -qi 'missing file' "$ERR" || fail "verify missing error: $(cat "$ERR")"
+rm -rf "$T/corrupt/$S1"
+cp -a "$T/dest/$S1" "$T/corrupt/$S1"
+
+# extra payload file
+printf 'extra\n' > "$T/corrupt/$S1/data/extra.txt"
+run_fail verify "$CDEST" "$S1"
+grep -qi 'extra file' "$ERR" || fail "verify extra error: $(cat "$ERR")"
+rm -rf "$T/corrupt/$S1"
+cp -a "$T/dest/$S1" "$T/corrupt/$S1"
+
+# bad oxum
+sed -i 's/^Payload-Oxum: .*/Payload-Oxum: 999.999/' "$T/corrupt/$S1/bag-info.txt"
+run_fail verify "$CDEST" "$S1"
+grep -qi 'Payload-Oxum validation failed' "$ERR" || fail "verify oxum error: $(cat "$ERR")"
+rm -rf "$T/corrupt/$S1"
+cp -a "$T/dest/$S1" "$T/corrupt/$S1"
+
+# tagmanifest checksum mismatch
+printf 'X' >> "$T/corrupt/$S1/bagit.txt"
+run_fail verify "$CDEST" "$S1"
+grep -qi 'checksum mismatch: bagit.txt' "$ERR" || fail "verify tagmanifest error: $(cat "$ERR")"
+
+run_fail verify "$DEST" "1999-01-01_000000"
+grep -qi 'snapshot not found' "$ERR" || fail "verify missing snapshot error: $(cat "$ERR")"
+
 # --- Failure: missing snapshot ---
 run_fail restore "$DEST" "1999-01-01_000000" "$T/out/missing"
 grep -qi 'snapshot not found' "$ERR" || fail "missing snapshot error: $(cat "$ERR")"
