@@ -177,6 +177,18 @@ MIN=$(ls "$T/dest" | sort | head -n 1)
 [ -z "$(ls -a "$T/dest" | grep '^\.tmp-' || true)" ] || fail "temp dir left after backup 2"
 validate_bag "$T/dest/$S2"
 
+# --- Diff two snapshots and source vs snapshot ---
+run_ok diff "$DEST" "$S1" "$S2"
+EXPECT_DIFF=$(printf 'changed  change.txt\nremoved  delete.txt\nadded    new.txt')
+[ "$(cat "$OUT")" = "$EXPECT_DIFF" ] || fail "diff S1 S2: $(cat "$OUT")"
+run_ok diff "$DEST" "$S2" "$S1"
+EXPECT_DIFFR=$(printf 'changed  change.txt\nadded    delete.txt\nremoved  new.txt')
+[ "$(cat "$OUT")" = "$EXPECT_DIFFR" ] || fail "diff S2 S1: $(cat "$OUT")"
+run_ok diff "$DEST" "$S1" "$S1"
+[ -z "$(cat "$OUT")" ] || fail "diff identical snapshots not empty: $(cat "$OUT")"
+run_ok diff "$T/src" "$DEST" "$S2"
+[ -z "$(cat "$OUT")" ] || fail "source diff against matching snapshot: $(cat "$OUT")"
+
 # --- Dry-run shows changes without writing ---
 BEFORE=$(ls -a "$T/dest" | sort)
 run_ok backup --dry-run "$T/src" "$DEST"
@@ -203,6 +215,10 @@ grep -q '^transfer  drynew.txt$' "$OUT" || fail "dry-run missing transfer drynew
 grep -q '^delete    new.txt$' "$OUT" || fail "dry-run missing delete new.txt: $(cat "$OUT")"
 grep -q '^hardlink  sub/b.txt$' "$OUT" || fail "dry-run missing hardlink sub/b.txt: $(cat "$OUT")"
 [ "$BEFORE" = "$(ls -a "$T/dest" | sort)" ] || fail "dry-run after edit changed destination"
+
+run_ok diff "$T/src" "$DEST" "$S2"
+EXPECT_SRCDIFF=$(printf 'changed  a.txt\nadded    drynew.txt\nremoved  new.txt')
+[ "$(cat "$OUT")" = "$EXPECT_SRCDIFF" ] || fail "source diff after edits: $(cat "$OUT")"
 
 # --- Hardlinks, changed-only upload, deletions ---
 [ "$(stat -c '%i' "$T/dest/$S1/data/a.txt")" = "$(stat -c '%i' "$T/dest/$S2/data/a.txt")" ] || fail "a.txt not hardlinked"
@@ -331,6 +347,8 @@ grep -qi 'checksum mismatch: bagit.txt' "$ERR" || fail "verify tagmanifest error
 
 run_fail verify "$DEST" "1999-01-01_000000"
 grep -qi 'snapshot not found' "$ERR" || fail "verify missing snapshot error: $(cat "$ERR")"
+run_fail diff "$DEST" "$S1" "1999-01-01_000000"
+grep -qi 'cannot read\|not found' "$ERR" || fail "diff missing snapshot error: $(cat "$ERR")"
 
 # --- Failure: missing snapshot ---
 run_fail restore "$DEST" "1999-01-01_000000" "$T/out/missing"

@@ -134,6 +134,9 @@ grep -qx 'sub/b.txt' "$OUT" || { echo "leakcheck: missing sub/b.txt in list" >&2
 run_ls verify "$DEST" "$S1"
 grep -q "snapshot $S1: OK" "$OUT" || { echo "leakcheck: verify failed" >&2; exit 1; }
 
+run_ls diff "$DEST" "$S1" "$S2"
+grep -q '^changed  a.txt$' "$OUT" || { echo "leakcheck: diff failed" >&2; exit 1; }
+
 run_ls backup --dry-run "$T/src" "$DEST"
 grep -q '^hardlink  sub/b.txt$' "$OUT" || { echo "leakcheck: dry-run failed" >&2; exit 1; }
 

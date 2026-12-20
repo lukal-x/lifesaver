@@ -5,6 +5,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "bagit.h"
+#include "diff.h"
 #include "inspect.h"
 #include "restore.h"
 #include "snapshot.h"
@@ -20,6 +21,8 @@ static int usage(void)
             "  lifesaver restore <user@host:path> <snapshot> <dir>\n"
             "  lifesaver restore <user@host:path> <snapshot> <path> <dir>\n"
             "  lifesaver list    <user@host:path> [snapshot]\n"
+            "  lifesaver diff    <user@host:path> <snap1> <snap2>\n"
+            "  lifesaver diff    <dir> <user@host:path> <snapshot>\n"
             "  lifesaver verify  <user@host:path> <snapshot>\n");
     return 2;
 }
@@ -232,6 +235,35 @@ int main(int argc, char **argv)
         else
             rc = restore_snapshot_path(&r, d.path, argv[3], argv[4],
                                        argv[5], err, sizeof(err));
+        if(rc != 0)
+            fprintf(stderr, "lifesaver: %s\n", err);
+        remote_close(&r);
+        dest_free(&d);
+        return rc == 0 ? 0 : 1;
+    }
+    if(strcmp(argv[1], "diff") == 0) {
+        if(argc != 5)
+            return usage();
+        struct dest d;
+        char derr[512];
+        int dest_first = dest_parse(argv[2], &d, derr,
+                                    sizeof(derr)) == 0;
+        if(!dest_first && parse_or_report(argv[3], &d) != 0)
+            return 2;
+        char err[512];
+        struct remote r;
+        if(remote_open(&d, &r, err, sizeof(err)) != 0) {
+            fprintf(stderr, "lifesaver: %s\n", err);
+            dest_free(&d);
+            return 1;
+        }
+        int rc;
+        if(dest_first)
+            rc = diff_snapshots(&r, d.path, argv[3], argv[4],
+                                stdout, err, sizeof(err));
+        else
+            rc = diff_source_snapshot(&r, d.path, argv[4], argv[2],
+                                      stdout, err, sizeof(err));
         if(rc != 0)
             fprintf(stderr, "lifesaver: %s\n", err);
         remote_close(&r);
