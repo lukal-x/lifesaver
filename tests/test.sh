@@ -1,0 +1,265 @@
+#!/bin/sh
+# Functional end-to-end suite against a local sshd + sftp-server.
+set -eu
+export PYTHONDONTWRITEBYTECODE=1
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+BIN=${BIN:-$ROOT/build/lifesaver}
+[ -x "$BIN" ] || { echo "test: binary not found: $BIN" >&2; exit 2; }
+
+SSHD=$(command -v sshd 2>/dev/null || true)
+if [ -z "$SSHD" ]; then
+    for p in /usr/sbin/sshd /usr/local/sbin/sshd /sbin/sshd; do
+        [ -x "$p" ] && SSHD=$p && break
+    done
+fi
+[ -n "$SSHD" ] || { echo "test: sshd not found" >&2; exit 2; }
+
+SFTPSERVER=""
+for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server \
+         /usr/libexec/sftp-server /usr/lib/ssh/sftp-server; do
+    [ -x "$p" ] && SFTPSERVER=$p && break
+done
+[ -n "$SFTPSERVER" ] || { echo "test: sftp-server not found" >&2; exit 2; }
+
+for c in ssh-keygen ssh-agent ssh-add python3; do
+    command -v "$c" >/dev/null 2>&1 || {
+        echo "test: $c not found" >&2; exit 2;
+    }
+done
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/lifesaver-test.XXXXXX")
+SSHD_PID=""
+AGENT_PID=""
+cleanup() {
+    [ -n "$SSHD_PID" ] && kill "$SSHD_PID" 2>/dev/null || true
+    [ -n "$AGENT_PID" ] && kill "$AGENT_PID" 2>/dev/null || true
+    rm -rf "$T"
+}
+trap cleanup EXIT HUP INT TERM
+
+fail() {
+    echo "test: FAIL: $*" >&2
+    exit 1
+}
+
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+
+mkdir -p "$T/home/.ssh" "$T/sshd" "$T/src/sub/deep" "$T/src/empty" "$T/out"
+ssh-keygen -q -t ed25519 -N '' -f "$T/sshd/hostkey"
+ssh-keygen -q -t ed25519 -N '' -f "$T/id"
+cp "$T/id.pub" "$T/sshd/authorized_keys"
+
+KEYLINE=$(awk '{print $1 " " $2}' "$T/sshd/hostkey.pub")
+printf '[127.0.0.1]:%s %s\n' "$PORT" "$KEYLINE" > "$T/home/.ssh/known_hosts"
+
+cat > "$T/sshd/config" <<EOF
+Port $PORT
+ListenAddress 127.0.0.1
+HostKey $T/sshd/hostkey
+AuthorizedKeysFile $T/sshd/authorized_keys
+PidFile $T/sshd/pid
+LogLevel ERROR
+StrictModes no
+UsePAM no
+PasswordAuthentication no
+PubkeyAuthentication yes
+Subsystem sftp $SFTPSERVER
+EOF
+
+"$SSHD" -f "$T/sshd/config" -E "$T/sshd/log"
+i=0
+while [ ! -s "$T/sshd/pid" ] && [ "$i" -lt 100 ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
+[ -s "$T/sshd/pid" ] || { cat "$T/sshd/log" >&2 || true; exit 1; }
+SSHD_PID=$(cat "$T/sshd/pid")
+sleep 0.2
+
+eval "$(ssh-agent -s -a "$T/agent.sock" 2>/dev/null)" >/dev/null
+AGENT_PID=${SSH_AGENT_PID:-}
+ssh-add "$T/id" >/dev/null 2>&1
+
+OUT="$T/stdout.txt"
+ERR="$T/stderr.txt"
+DEST="user1@127.0.0.1:$T/dest"
+
+run_ok() {
+    : > "$OUT"
+    : > "$ERR"
+    if ! LIFESAVER_SSH_PORT="$PORT" HOME="$T/home" \
+         SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \
+         "$BIN" "$@" >"$OUT" 2>"$ERR"; then
+        cat "$OUT" "$ERR" >&2
+        fail "command failed: lifesaver $*"
+    fi
+}
+
+run_fail() {
+    : > "$OUT"
+    : > "$ERR"
+    if LIFESAVER_SSH_PORT="$PORT" HOME="$T/home" \
+       SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \
+       "$BIN" "$@" >"$OUT" 2>"$ERR"; then
+        cat "$OUT" "$ERR" >&2
+        fail "command unexpectedly succeeded: lifesaver $*"
+    fi
+}
+
+validate_bag() {
+    python3 - "$ROOT" "$1" <<'PY'
+import sys, importlib.metadata
+_orig = importlib.metadata.version
+def _v(n):
+    try:
+        return _orig(n)
+    except Exception:
+        return '0.0.dev0'
+importlib.metadata.version = _v
+sys.path.insert(0, sys.argv[1] + '/vendor/bagit')
+import bagit
+b = bagit.Bag(sys.argv[2])
+if not b.is_valid():
+    raise SystemExit('bag is not valid: ' + sys.argv[2])
+PY
+}
+
+# --- Source tree: nested dirs, empty dir, perms, mtimes ---
+printf 'alpha\n' > "$T/src/a.txt"
+printf 'old change\n' > "$T/src/change.txt"
+printf 'delete me\n' > "$T/src/delete.txt"
+printf 'beta\n' > "$T/src/sub/b.txt"
+printf 'gamma\n' > "$T/src/sub/deep/c.txt"
+chmod 640 "$T/src/a.txt"
+chmod 644 "$T/src/change.txt"
+chmod 644 "$T/src/delete.txt"
+chmod 600 "$T/src/sub/b.txt"
+chmod 644 "$T/src/sub/deep/c.txt"
+chmod 750 "$T/src/sub"
+chmod 755 "$T/src/sub/deep"
+chmod 700 "$T/src/empty"
+touch -d '2020-01-02 03:04:05 UTC' "$T/src/a.txt"
+touch -d '2020-02-03 04:05:06 UTC' "$T/src/change.txt"
+touch -d '2020-03-04 05:06:07 UTC' "$T/src/delete.txt"
+touch -d '2020-04-05 06:07:08 UTC' "$T/src/sub/b.txt"
+touch -d '2020-05-06 07:08:09 UTC' "$T/src/sub/deep/c.txt"
+touch -d '2019-06-07 08:09:10 UTC' "$T/src/sub"
+touch -d '2019-07-08 09:10:11 UTC' "$T/src/sub/deep"
+touch -d '2019-08-09 10:11:12 UTC' "$T/src/empty"
+cp -a "$T/src" "$T/expect1"
+
+# --- First backup ---
+run_ok backup "$T/src" "$DEST"
+grep -q '5 files, 5 transferred, 0 hardlinked' "$ERR" || fail "first backup counts: $(cat "$ERR")"
+run_ok list "$DEST"
+[ "$(wc -l < "$OUT" | tr -d ' ')" = "1" ] || fail "expected one snapshot"
+S1=$(cat "$OUT")
+[ -d "$T/dest/$S1/data/empty" ] || fail "empty dir missing in snapshot 1"
+[ -d "$T/dest/$S1/data/sub/deep" ] || fail "nested dir missing in snapshot 1"
+validate_bag "$T/dest/$S1"
+[ -z "$(ls -a "$T/dest" | grep '^\.tmp-' || true)" ] || fail "temp dir left after backup 1"
+
+# --- Second backup: change one, add one, delete one ---
+sleep 1
+printf 'changed content here\n' > "$T/src/change.txt"
+rm "$T/src/delete.txt"
+printf 'brand new\n' > "$T/src/new.txt"
+run_ok backup "$T/src" "$DEST"
+grep -q '5 files, 2 transferred, 3 hardlinked' "$ERR" || fail "second backup counts: $(cat "$ERR")"
+run_ok list "$DEST"
+[ "$(wc -l < "$OUT" | tr -d ' ')" = "2" ] || fail "expected two snapshots"
+S2=$(sed -n '1p' "$OUT")
+LISTED_S1=$(sed -n '2p' "$OUT")
+MAX=$(ls "$T/dest" | sort | tail -n 1)
+MIN=$(ls "$T/dest" | sort | head -n 1)
+[ "$S2" = "$MAX" ] && [ "$LISTED_S1" = "$MIN" ] || fail "snapshots not newest first: $OUT"
+[ -z "$(ls -a "$T/dest" | grep '^\.tmp-' || true)" ] || fail "temp dir left after backup 2"
+validate_bag "$T/dest/$S2"
+
+# --- Hardlinks, changed-only upload, deletions ---
+[ "$(stat -c '%i' "$T/dest/$S1/data/a.txt")" = "$(stat -c '%i' "$T/dest/$S2/data/a.txt")" ] || fail "a.txt not hardlinked"
+[ "$(stat -c '%i' "$T/dest/$S1/data/sub/b.txt")" = "$(stat -c '%i' "$T/dest/$S2/data/sub/b.txt")" ] || fail "sub/b.txt not hardlinked"
+[ "$(stat -c '%i' "$T/dest/$S1/data/sub/deep/c.txt")" = "$(stat -c '%i' "$T/dest/$S2/data/sub/deep/c.txt")" ] || fail "sub/deep/c.txt not hardlinked"
+[ "$(stat -c '%h' "$T/dest/$S2/data/a.txt")" -ge 2 ] || fail "hardlink count not >= 2"
+[ "$(stat -c '%i' "$T/dest/$S1/data/change.txt")" != "$(stat -c '%i' "$T/dest/$S2/data/change.txt")" ] || fail "changed file reused inode"
+[ -f "$T/dest/$S1/data/delete.txt" ] || fail "delete.txt missing from snapshot 1"
+[ ! -e "$T/dest/$S2/data/delete.txt" ] || fail "deletion did not propagate"
+[ "$(cat "$T/dest/$S2/data/change.txt")" = "changed content here" ] || fail "changed content wrong"
+[ "$(cat "$T/dest/$S2/data/new.txt")" = "brand new" ] || fail "new file content wrong"
+[ -d "$T/dest/$S2/data/empty" ] || fail "empty dir missing in snapshot 2"
+[ "$(stat -c '%a' "$T/dest/$S2/data/sub")" = "750" ] || fail "dir mode not preserved in snapshot"
+[ "$(stat -c '%a' "$T/dest/$S2/data/empty")" = "700" ] || fail "empty dir mode not preserved in snapshot"
+[ "$(stat -c '%Y' "$T/dest/$S2/data/sub")" = "$(stat -c '%Y' "$T/src/sub")" ] || fail "dir mtime not preserved in snapshot"
+
+# --- List contents ---
+run_ok list "$DEST" "$S1"
+EXPECT1=$(printf '%s\n%s\n%s\n%s\n%s' 'a.txt' 'change.txt' 'delete.txt' 'sub/b.txt' 'sub/deep/c.txt')
+[ "$(cat "$OUT")" = "$EXPECT1" ] || fail "snapshot 1 listing: $(cat "$OUT")"
+run_ok list "$DEST" "$S2"
+EXPECT2=$(printf '%s\n%s\n%s\n%s\n%s' 'a.txt' 'change.txt' 'new.txt' 'sub/b.txt' 'sub/deep/c.txt')
+[ "$(cat "$OUT")" = "$EXPECT2" ] || fail "snapshot 2 listing: $(cat "$OUT")"
+
+# --- Whole restore of snapshot 1 ---
+run_ok restore "$DEST" "$S1" "$T/out/whole"
+diff -r "$T/expect1" "$T/out/whole" >/dev/null || fail "whole restore differs from source"
+[ -d "$T/out/whole/empty" ] || fail "empty dir missing after whole restore"
+[ "$(stat -c '%a' "$T/out/whole/a.txt")" = "640" ] || fail "a.txt mode not preserved"
+[ "$(stat -c '%Y' "$T/out/whole/a.txt")" = "$(stat -c '%Y' "$T/expect1/a.txt")" ] || fail "a.txt mtime not preserved"
+[ "$(stat -c '%a' "$T/out/whole/sub/b.txt")" = "600" ] || fail "sub/b.txt mode not preserved"
+[ "$(stat -c '%Y' "$T/out/whole/sub/b.txt")" = "$(stat -c '%Y' "$T/expect1/sub/b.txt")" ] || fail "sub/b.txt mtime not preserved"
+[ "$(stat -c '%a' "$T/out/whole/sub")" = "750" ] || fail "restored dir mode not preserved"
+[ "$(stat -c '%Y' "$T/out/whole/sub")" = "$(stat -c '%Y' "$T/expect1/sub")" ] || fail "restored dir mtime not preserved"
+[ "$(stat -c '%a' "$T/out/whole/empty")" = "700" ] || fail "restored empty dir mode not preserved"
+[ "$(stat -c '%Y' "$T/out/whole/empty")" = "$(stat -c '%Y' "$T/expect1/empty")" ] || fail "restored empty dir mtime not preserved"
+
+# --- Whole restore of snapshot 2 ---
+run_ok restore "$DEST" "$S2" "$T/out/whole2"
+[ "$(cat "$T/out/whole2/change.txt")" = "changed content here" ] || fail "restored changed file wrong"
+[ "$(cat "$T/out/whole2/new.txt")" = "brand new" ] || fail "restored new file wrong"
+[ ! -e "$T/out/whole2/delete.txt" ] || fail "deleted file restored from snapshot 2"
+
+# --- Single file restore ---
+run_ok restore "$DEST" "$S1" "sub/b.txt" "$T/out/single"
+[ "$(cat "$T/out/single/sub/b.txt")" = "beta" ] || fail "single file restore content wrong"
+[ "$(stat -c '%a' "$T/out/single/sub/b.txt")" = "600" ] || fail "single file restore mode wrong"
+[ "$(stat -c '%Y' "$T/out/single/sub/b.txt")" = "$(stat -c '%Y' "$T/expect1/sub/b.txt")" ] || fail "single file restore mtime wrong"
+[ ! -e "$T/out/single/a.txt" ] || fail "single file restore copied siblings"
+[ ! -e "$T/out/single/sub/deep" ] || fail "single file restore copied deep dir"
+
+# --- Single subdirectory restore ---
+run_ok restore "$DEST" "$S1" "sub" "$T/out/subdir"
+diff -r "$T/expect1/sub" "$T/out/subdir/sub" >/dev/null || fail "subdir restore differs from source"
+[ ! -e "$T/out/subdir/a.txt" ] || fail "subdir restore copied sibling file"
+[ "$(stat -c '%a' "$T/out/subdir/sub")" = "750" ] || fail "subdir restore mode wrong"
+[ "$(stat -c '%Y' "$T/out/subdir/sub")" = "$(stat -c '%Y' "$T/expect1/sub")" ] || fail "subdir restore mtime wrong"
+
+# --- Failure: missing snapshot ---
+run_fail restore "$DEST" "1999-01-01_000000" "$T/out/missing"
+grep -qi 'snapshot not found' "$ERR" || fail "missing snapshot error: $(cat "$ERR")"
+[ ! -e "$T/out/missing" ] || fail "missing snapshot created local dir"
+run_fail list "$DEST" "1999-01-01_000000"
+
+# --- Failure: bad host key ---
+mkdir -p "$T/badhome/.ssh"
+ssh-keygen -q -t ed25519 -N '' -f "$T/wrongkey"
+WRONG=$(awk '{print $1 " " $2}' "$T/wrongkey.pub")
+printf '[127.0.0.1]:%s %s\n' "$PORT" "$WRONG" > "$T/badhome/.ssh/known_hosts"
+if LIFESAVER_SSH_PORT="$PORT" HOME="$T/badhome" \
+   SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \
+   "$BIN" list "$DEST" >"$OUT" 2>"$ERR"; then
+    fail "bad host key was accepted"
+fi
+grep -qi 'host key mismatch' "$ERR" || fail "bad host key error: $(cat "$ERR")"
+
+# --- Failure: failed backup leaves no temp/partial snapshot ---
+mkdir -p "$T/failsrc"
+printf 'ok\n' > "$T/failsrc/f.txt"
+ln -s f.txt "$T/failsrc/link.txt"
+BEFORE=$(ls -a "$T/dest" | sort)
+run_fail backup "$T/failsrc" "$DEST"
+AFTER=$(ls -a "$T/dest" | sort)
+[ "$BEFORE" = "$AFTER" ] || fail "failed backup changed destination"
+[ -z "$(printf '%s\n' "$AFTER" | grep '^\.tmp-' || true)" ] || fail "failed backup left temp dir"
+
+echo "test: OK"

@@ -38,10 +38,13 @@ $(BIN_ASAN): $(SRCS) $(wildcard src/*.h) $(LIBSSH2_A) $(LIBRSYNC_A)
 		$(LIBSSH2_A) $(LIBRSYNC_A) \
 		$(PYLIB) -lssl -lcrypto -lz
 
+test: $(BIN)
+	@BIN="$(BIN)" sh tests/test.sh
+
 leakcheck: $(BIN_ASAN)
 	@ASAN_BIN="$(BIN_ASAN)" sh tests/leakcheck.sh
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean leakcheck
+.PHONY: all clean test leakcheck

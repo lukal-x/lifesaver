@@ -151,6 +151,23 @@ static int remote_hardlink(LIBSSH2_SESSION *session, const char *target,
     return 0;
 }
 
+static int set_remote_file_attrs(LIBSSH2_SFTP *sftp, const char *path,
+                                const struct stat *st,
+                                char *err, size_t errlen)
+{
+    LIBSSH2_SFTP_ATTRIBUTES attrs;
+    memset(&attrs, 0, sizeof(attrs));
+    attrs.flags = LIBSSH2_SFTP_ATTR_ACMODTIME |
+                  LIBSSH2_SFTP_ATTR_PERMISSIONS;
+    attrs.atime = (unsigned long)st->st_atime;
+    attrs.mtime = (unsigned long)st->st_mtime;
+    attrs.permissions = (unsigned long)(st->st_mode & 0777);
+    if(libssh2_sftp_setstat(sftp, path, &attrs) != 0)
+        return sftp_error(sftp, "cannot set attributes on", path,
+                          err, errlen);
+    return 0;
+}
+
 static int upload_file(LIBSSH2_SFTP *sftp, const char *local_path,
                        const char *remote_path, const struct stat *st,
                        char *err, size_t errlen)
@@ -207,17 +224,7 @@ static int upload_file(LIBSSH2_SFTP *sftp, const char *local_path,
     if(rc != 0)
         return rc;
 
-    LIBSSH2_SFTP_ATTRIBUTES attrs;
-    memset(&attrs, 0, sizeof(attrs));
-    attrs.flags = LIBSSH2_SFTP_ATTR_ACMODTIME |
-                  LIBSSH2_SFTP_ATTR_PERMISSIONS;
-    attrs.atime = (unsigned long)st->st_atime;
-    attrs.mtime = (unsigned long)st->st_mtime;
-    attrs.permissions = (unsigned long)(st->st_mode & 0777);
-    if(libssh2_sftp_setstat(sftp, remote_path, &attrs) != 0)
-        return sftp_error(sftp, "cannot set attributes on", remote_path,
-                          err, errlen);
-    return 0;
+    return set_remote_file_attrs(sftp, remote_path, st, err, errlen);
 }
 
 struct walk_ctx {
@@ -296,9 +303,12 @@ static int walk_dir(struct walk_ctx *ctx, const char *local_dir,
             if(ensure_remote_dir(ctx->r->sftp, dest_dir,
                                  ctx->err, ctx->errlen) != 0)
                 rc = -1;
-            free(dest_dir);
             if(rc == 0)
                 rc = walk_dir(ctx, local_path, rel);
+            if(rc == 0)
+                rc = set_remote_file_attrs(ctx->r->sftp, dest_dir, &st,
+                                           ctx->err, ctx->errlen);
+            free(dest_dir);
         }
         else if(S_ISREG(st.st_mode)) {
             char *dest_path = path_join(ctx->dest_data, rel);
