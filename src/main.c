@@ -7,6 +7,7 @@
 #include "bagit.h"
 #include "diff.h"
 #include "inspect.h"
+#include "prune.h"
 #include "restore.h"
 #include "snapshot.h"
 #include "ssh.h"
@@ -23,6 +24,7 @@ static int usage(void)
             "  lifesaver list    <user@host:path> [snapshot]\n"
             "  lifesaver diff    <user@host:path> <snap1> <snap2>\n"
             "  lifesaver diff    <dir> <user@host:path> <snapshot>\n"
+            "  lifesaver prune   <user@host:path> --keep N [--dry-run]\n"
             "  lifesaver verify  <user@host:path> <snapshot>\n");
     return 2;
 }
@@ -34,6 +36,21 @@ static int parse_or_report(const char *spec, struct dest *d)
         fprintf(stderr, "lifesaver: %s\n", err);
         return -1;
     }
+    return 0;
+}
+
+static int parse_keep_value(const char *s, unsigned long *out)
+{
+    if(!s || !*s)
+        return -1;
+    for(const char *p = s; *p; p++)
+        if(*p < '0' || *p > '9')
+            return -1;
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if(!end || *end)
+        return -1;
+    *out = v;
     return 0;
 }
 
@@ -264,6 +281,56 @@ int main(int argc, char **argv)
         else
             rc = diff_source_snapshot(&r, d.path, argv[4], argv[2],
                                       stdout, err, sizeof(err));
+        if(rc != 0)
+            fprintf(stderr, "lifesaver: %s\n", err);
+        remote_close(&r);
+        dest_free(&d);
+        return rc == 0 ? 0 : 1;
+    }
+    if(strcmp(argv[1], "prune") == 0) {
+        int dry_run = 0;
+        int keep_set = 0;
+        unsigned long keep = 0;
+        const char *dest_arg = NULL;
+        for(int i = 2; i < argc; i++) {
+            if(strcmp(argv[i], "--dry-run") == 0 ||
+               strcmp(argv[i], "-n") == 0)
+                dry_run = 1;
+            else if(strcmp(argv[i], "--keep") == 0) {
+                if(keep_set || i + 1 >= argc)
+                    return usage();
+                if(parse_keep_value(argv[++i], &keep) != 0) {
+                    fprintf(stderr, "lifesaver: invalid --keep value\n");
+                    return 2;
+                }
+                keep_set = 1;
+            }
+            else if(strncmp(argv[i], "--keep=", 7) == 0) {
+                if(keep_set || parse_keep_value(argv[i] + 7, &keep) != 0) {
+                    fprintf(stderr, "lifesaver: invalid --keep value\n");
+                    return 2;
+                }
+                keep_set = 1;
+            }
+            else if(!dest_arg)
+                dest_arg = argv[i];
+            else
+                return usage();
+        }
+        if(!dest_arg || !keep_set)
+            return usage();
+        struct dest d;
+        if(parse_or_report(dest_arg, &d) != 0)
+            return 2;
+        char err[512];
+        struct remote r;
+        if(remote_open(&d, &r, err, sizeof(err)) != 0) {
+            fprintf(stderr, "lifesaver: %s\n", err);
+            dest_free(&d);
+            return 1;
+        }
+        int rc = prune_snapshots(&r, d.path, keep, dry_run, stdout,
+                                 err, sizeof(err));
         if(rc != 0)
             fprintf(stderr, "lifesaver: %s\n", err);
         remote_close(&r);

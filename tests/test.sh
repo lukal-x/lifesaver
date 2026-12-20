@@ -378,4 +378,31 @@ AFTER=$(ls -a "$T/dest" | sort)
 [ "$BEFORE" = "$AFTER" ] || fail "failed backup changed destination"
 [ -z "$(printf '%s\n' "$AFTER" | grep '^\.tmp-' || true)" ] || fail "failed backup left temp dir"
 
+# --- Prune: keep last N snapshots ---
+BEFORE_INODE=$(stat -c '%i' "$T/dest/$S2/data/a.txt")
+run_ok prune "$DEST" --keep 2 --dry-run
+grep -q "would delete $S1" "$OUT" || fail "prune dry-run listing: $(cat "$OUT")"
+[ -d "$T/dest/$S1" ] || fail "prune dry-run deleted $S1"
+[ "$(ls "$T/dest" | wc -l | tr -d ' ')" = "3" ] || fail "prune dry-run changed dest"
+
+run_ok prune "$DEST" --keep 2
+grep -q "deleted $S1" "$OUT" || fail "prune output: $(cat "$OUT")"
+[ ! -e "$T/dest/$S1" ] || fail "prune did not delete oldest $S1"
+[ -f "$T/dest/$S2/data/a.txt" ] || fail "prune damaged remaining snapshot $S2"
+[ "$(stat -c '%i' "$T/dest/$S2/data/a.txt")" = "$BEFORE_INODE" ] || fail "prune changed remaining inode"
+validate_bag "$T/dest/$S2"
+run_ok verify "$DEST" "$S2"
+grep -q "snapshot $S2: OK" "$OUT" || fail "verify after prune failed: $(cat "$OUT")"
+run_ok list "$DEST"
+[ "$(printf '%s\n%s' "$S3" "$S2")" = "$(cat "$OUT")" ] || fail "prune kept wrong snapshots: $(cat "$OUT")"
+
+run_ok prune "$DEST" --keep 0
+[ ! -e "$T/dest/$S2" ] || fail "prune --keep 0 did not delete older $S2"
+[ -d "$T/dest/$S3" ] || fail "prune --keep 0 deleted newest $S3"
+run_ok list "$DEST"
+[ "$(cat "$OUT")" = "$S3" ] || fail "prune --keep 0 kept wrong snapshot: $(cat "$OUT")"
+run_ok prune "$DEST" --keep 5
+[ "$(cat "$OUT")" = "" ] || fail "prune with keep > count printed: $(cat "$OUT")"
+[ -d "$T/dest/$S3" ] || fail "prune keep 5 removed newest"
+
 echo "test: OK"
