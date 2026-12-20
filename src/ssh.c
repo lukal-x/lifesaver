@@ -26,6 +26,15 @@ int dest_parse(const char *spec, struct dest *out, char *err, size_t errlen)
 {
     memset(out, 0, sizeof(*out));
     out->port = 22;
+    /* Test hook: allow a local sshd on a non-default port without changing
+     * the user@host:path destination syntax. */
+    const char *portenv = getenv("LIFESAVER_SSH_PORT");
+    if(portenv && *portenv) {
+        char *end = NULL;
+        long p = strtol(portenv, &end, 10);
+        if(end && *end == '\0' && p > 0 && p <= 65535)
+            out->port = (int)p;
+    }
 
     if(!spec || !*spec) {
         set_err(err, errlen, "empty destination");

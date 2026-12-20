@@ -1,5 +1,6 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -g -Wall -Wextra -std=c11
+ASAN_FLAGS := -fsanitize=address -g -O1 -fno-omit-frame-pointer
 PYINC   := $(shell python3-config --includes)
 PYLIB   := $(shell python3-config --ldflags --embed)
 
@@ -9,7 +10,7 @@ LIBRSYNC:= $(BUILD)/librsync
 LIBSSH2_A := $(LIBSSH2)/src/libssh2.a
 LIBRSYNC_A:= $(LIBRSYNC)/librsync.a
 BIN     := $(BUILD)/lifesaver
-
+BIN_ASAN:= $(BUILD)/lifesaver-asan
 SRCS    := $(wildcard src/*.c)
 
 all: $(BIN)
@@ -31,7 +32,16 @@ $(BIN): $(SRCS) $(wildcard src/*.h) $(LIBSSH2_A) $(LIBRSYNC_A)
 		$(LIBSSH2_A) $(LIBRSYNC_A) \
 		$(PYLIB) -lssl -lcrypto -lz
 
+$(BIN_ASAN): $(SRCS) $(wildcard src/*.h) $(LIBSSH2_A) $(LIBRSYNC_A)
+	$(CC) $(CFLAGS) $(ASAN_FLAGS) $(PYINC) -Ivendor/libssh2/include -Ivendor/librsync/src \
+		-o $@ $(SRCS) \
+		$(LIBSSH2_A) $(LIBRSYNC_A) \
+		$(PYLIB) -lssl -lcrypto -lz
+
+leakcheck: $(BIN_ASAN)
+	@ASAN_BIN="$(BIN_ASAN)" sh tests/leakcheck.sh
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean
+.PHONY: all clean leakcheck
