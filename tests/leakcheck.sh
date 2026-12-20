@@ -174,4 +174,10 @@ run_ls restore "$ARCDEST" "$ARCSNAP" "$T/out/arcwhole"
 run_ls restore "$ARCDEST" "$ARCSNAP" "sub/b.txt" "$T/out/arcsingle"
 [ "$(cat "$T/out/arcsingle/sub/b.txt")" = "beta" ] || { echo "leakcheck: archive member restore failed" >&2; exit 1; }
 
+run_ls export-tar "$DEST" "$S2" "$T/out/export.tar"
+tar -tf "$T/out/export.tar" | grep -qx 'a.txt' || { echo "leakcheck: export-tar failed" >&2; exit 1; }
+mkdir -p "$T/out/exp"
+tar -xf "$T/out/export.tar" -C "$T/out/exp"
+[ "$(cat "$T/out/exp/a.txt")" = "alpha changed" ] || { echo "leakcheck: export-tar content failed" >&2; exit 1; }
+
 echo "leakcheck: OK"

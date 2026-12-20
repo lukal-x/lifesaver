@@ -12,6 +12,7 @@
 #include "cleanup.h"
 #include "config.h"
 #include "diff.h"
+#include "export.h"
 #include "inspect.h"
 #include "lock.h"
 #include "prune.h"
@@ -29,6 +30,7 @@ static int usage(void)
             "  lifesaver restore <user@host:path> <snapshot> <dir>\n"
             "  lifesaver restore <user@host:path> <snapshot> <path> <dir>\n"
             "  lifesaver list    <user@host:path> [snapshot]\n"
+            "  lifesaver export-tar <user@host:path> <snapshot> <file|-> [path...]\n"
             "  lifesaver diff    <user@host:path> <snap1> <snap2>\n"
             "  lifesaver diff    <dir> <user@host:path> <snapshot>\n"
             "  lifesaver prune   <user@host:path> [--keep N | --strategy STR] [--dry-run]\n"
@@ -865,6 +867,32 @@ int main(int argc, char **argv)
         else
             rc = prune_snapshots_strategy(&r, d.path, strategy, dry_run,
                                           stdout, err, sizeof(err));
+        if(rc != 0)
+            fprintf(stderr, "lifesaver: %s\n", err);
+        remote_close(&r);
+        dest_free(&d);
+        return rc == 0 ? 0 : 1;
+    }
+    if(strcmp(argv[1], "export-tar") == 0) {
+        if(argc < 5)
+            return usage();
+        char dest_spec[4096];
+        if(resolve_dest_spec(config_path, argv[2], dest_spec,
+                             sizeof(dest_spec)) != 0)
+            return 1;
+        struct dest d;
+        if(parse_or_report(dest_spec, &d) != 0)
+            return 2;
+        char err[512];
+        struct remote r;
+        if(remote_open(&d, &r, err, sizeof(err)) != 0) {
+            fprintf(stderr, "lifesaver: %s\n", err);
+            dest_free(&d);
+            return 1;
+        }
+        int rc = export_tar(&r, d.path, argv[3], argv[4],
+                            &argv[5], (size_t)(argc - 5),
+                            err, sizeof(err));
         if(rc != 0)
             fprintf(stderr, "lifesaver: %s\n", err);
         remote_close(&r);

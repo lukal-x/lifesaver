@@ -913,4 +913,56 @@ run_ok -c "$CFG" restore docs "$D1" "$T/out/jobdocs"
 [ "$(cat "$T/out/jobdocs/secret.key")" = "secret" ] || fail "job docs restore secret.key"
 unset GNUPGHOME
 
+# --- Export snapshot or member as tar ---
+mkdir -p "$T/out" "$T/expsrc/sub" "$T/expsrc/empty"
+printf 'alpha\n' > "$T/expsrc/a.txt"
+printf 'beta\n' > "$T/expsrc/sub/b.txt"
+EXPDEST="user1@127.0.0.1:$T/expdest"
+run_ok backup "$T/expsrc" "$EXPDEST"
+run_ok list "$EXPDEST"
+EXPSNAP=$(cat "$OUT")
+run_ok export-tar "$EXPDEST" "$EXPSNAP" "$T/out/export.tar"
+tar -tf "$T/out/export.tar" | grep -qx 'a.txt' || fail "export tar missing a.txt"
+tar -tf "$T/out/export.tar" | grep -qx 'sub/b.txt' || fail "export tar missing sub/b.txt"
+mkdir -p "$T/out/exp_plain"
+tar -xf "$T/out/export.tar" -C "$T/out/exp_plain"
+diff -r "$T/expsrc" "$T/out/exp_plain" >/dev/null || fail "export whole tar differs from source"
+
+run_ok export-tar "$EXPDEST" "$EXPSNAP" "$T/out/member.tar" "sub/b.txt"
+tar -tf "$T/out/member.tar" | grep -qx 'sub/b.txt' || fail "member export missing sub/b.txt"
+if tar -tf "$T/out/member.tar" | grep -qx 'a.txt'; then
+    fail "member export included sibling a.txt"
+fi
+mkdir -p "$T/out/exp_member"
+tar -xf "$T/out/member.tar" -C "$T/out/exp_member"
+[ "$(cat "$T/out/exp_member/sub/b.txt")" = "beta" ] || fail "member export content wrong"
+
+run_ok export-tar "$EXPDEST" "$EXPSNAP" "-"
+tar -tf "$OUT" | grep -qx 'a.txt' || fail "stdout export tar missing a.txt"
+
+run_ok export-tar "$EXPDEST" "$EXPSNAP" "$T/out/export.tar.zst"
+tar --zstd -tf "$T/out/export.tar.zst" | grep -qx 'a.txt' || fail "zst export auto-compress failed"
+
+run_ok export-tar "$ARCDEST" "$ARCSNAP" "$T/out/arc-export.tar"
+tar -tf "$T/out/arc-export.tar" | grep -q 'sub/b.txt' || fail "archive export missing sub/b.txt"
+mkdir -p "$T/out/exp_arc"
+tar -xf "$T/out/arc-export.tar" -C "$T/out/exp_arc"
+[ "$(cat "$T/out/exp_arc/a.txt")" = "archive a" ] || fail "archive export content"
+[ -L "$T/out/exp_arc/link.txt" ] || fail "archive export symlink"
+
+export GNUPGHOME="$T/gnupg"
+run_ok export-tar "$ENCDEST" "$ENCSNAP" "$T/out/enc-export.tar" "sub/b.txt"
+mkdir -p "$T/out/exp_enc"
+tar -xf "$T/out/enc-export.tar" -C "$T/out/exp_enc"
+[ "$(cat "$T/out/exp_enc/sub/b.txt")" = "secret b" ] || fail "encrypted archive member export"
+unset GNUPGHOME
+
+run_ok -c "$CFG" export-tar photos "$J2" "$T/out/job-export.tar"
+mkdir -p "$T/out/exp_job"
+tar -xf "$T/out/job-export.tar" -C "$T/out/exp_job"
+[ "$(cat "$T/out/exp_job/a.txt")" = "secret a2" ] || fail "job export content"
+
+run_fail export-tar "$EXPDEST" "$EXPSNAP" "$T/out/bad-export.tar" "nope.txt"
+[ ! -e "$T/out/bad-export.tar" ] || fail "failed export left output file"
+
 echo "test: OK"
