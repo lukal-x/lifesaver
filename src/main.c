@@ -15,6 +15,7 @@
 #include "export.h"
 #include "inspect.h"
 #include "lock.h"
+#include "log.h"
 #include "prune.h"
 #include "restore.h"
 #include "snapshot.h"
@@ -126,6 +127,8 @@ int main(int argc, char **argv)
     const char *config_path = getenv("LIFESAVER_CONFIG");
     if(!config_path || !*config_path)
         config_path = "/etc/lifesaver.conf";
+    const char *log_dir_opt = NULL;
+    int log_to_dest_opt = 0;
     char *clean_argv[256];
     int clean_argc = 0;
     if(argc > 256)
@@ -139,6 +142,17 @@ int main(int argc, char **argv)
         }
         else if(strncmp(argv[i], "--config=", 9) == 0) {
             config_path = argv[i] + 9;
+        }
+        else if(strcmp(argv[i], "--log-dir") == 0) {
+            if(i + 1 >= argc)
+                return usage();
+            log_dir_opt = argv[++i];
+        }
+        else if(strncmp(argv[i], "--log-dir=", 10) == 0) {
+            log_dir_opt = argv[i] + 10;
+        }
+        else if(strcmp(argv[i], "--log-to-destination") == 0) {
+            log_to_dest_opt = 1;
         }
         else {
             if(clean_argc >= 256)
@@ -276,6 +290,7 @@ int main(int argc, char **argv)
         }
         struct config jcfg;
         int cfg_loaded = 0;
+        const char *job_name = NULL;
         if(src_arg && !dest_arg) {
             char cerr[256];
             if(config_load(config_path, &jcfg, cerr, sizeof(cerr)) != 0)
@@ -287,6 +302,7 @@ int main(int argc, char **argv)
                 config_free(&jcfg);
                 return 1;
             }
+            job_name = src_arg;
             src_arg = jb->source;
             dest_arg = jb->destination;
             if(jb->archive)
@@ -353,9 +369,25 @@ int main(int argc, char **argv)
             return 2;
         }
         char err[512];
+        struct runlog rlog;
+        memset(&rlog, 0, sizeof(rlog));
+        char mode[48];
+        snprintf(mode, sizeof(mode), "%s%s",
+                 archive_mode ? "archive" : "plain",
+                 dry_run ? "-dry-run" : "");
+        if(runlog_start(&rlog, log_dir_opt, log_to_dest_opt, job_name,
+                        src_arg, dest_arg, d.path, mode,
+                        err, sizeof(err)) != 0) {
+            fprintf(stderr, "lifesaver: %s\n", err);
+            dest_free(&d);
+            if(cfg_loaded)
+                config_free(&jcfg);
+            return 1;
+        }
         struct remote r;
         if(remote_open(&d, &r, err, sizeof(err)) != 0) {
             fprintf(stderr, "lifesaver: %s\n", err);
+            runlog_finish(&rlog, 0, NULL, NULL, err);
             dest_free(&d);
             if(cfg_loaded)
                 config_free(&jcfg);
@@ -368,6 +400,7 @@ int main(int argc, char **argv)
                 fprintf(stdout, "transfer  %s\n",
                         want_encrypt ? LIFESAVER_ARCHIVE_ENC_NAME
                                      : LIFESAVER_ARCHIVE_NAME);
+                runlog_finish(&rlog, 1, &r, "dry-run=true", NULL);
                 remote_close(&r);
                 dest_free(&d);
                 if(cfg_loaded)
@@ -381,6 +414,8 @@ int main(int argc, char **argv)
             if(has_prev < 0) {
                 fprintf(stderr, "lifesaver: cannot list destination %s\n",
                         d.path);
+                runlog_finish(&rlog, 0, &r, "dry-run=true",
+                              "cannot list destination");
                 remote_close(&r);
                 dest_free(&d);
                 if(cfg_loaded)
@@ -392,6 +427,7 @@ int main(int argc, char **argv)
                                 : NULL;
             if(has_prev > 0 && !prev_path) {
                 fprintf(stderr, "lifesaver: out of memory\n");
+                runlog_finish(&rlog, 0, &r, "dry-run=true", "out of memory");
                 remote_close(&r);
                 dest_free(&d);
                 if(cfg_loaded)
@@ -403,6 +439,8 @@ int main(int argc, char **argv)
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
             free(prev_path);
+            runlog_finish(&rlog, rc == 0, &r, "dry-run=true",
+                          rc == 0 ? NULL : (err[0] ? err : "dry-run failed"));
             remote_close(&r);
             dest_free(&d);
             if(cfg_loaded)
@@ -422,6 +460,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "lifesaver: out of memory\n");
             free(bag_path);
             free(tmp_path);
+            runlog_finish(&rlog, 0, &r, NULL, "out of memory");
             remote_close(&r);
             dest_free(&d);
             if(cfg_loaded)
@@ -638,6 +677,18 @@ int main(int argc, char **argv)
         if(local_archive) {
             unlink(local_archive);
             free(local_archive);
+        }
+        if(rc == 0) {
+            char detail[1024];
+            snprintf(detail, sizeof(detail),
+                     "snapshot=%s files=%lu transferred=%lu hardlinked=%lu bytes=%llu",
+                     bag_path, stats.files, stats.transferred,
+                     stats.hardlinked, stats.bytes);
+            runlog_finish(&rlog, 1, &r, detail, NULL);
+        }
+        else {
+            runlog_finish(&rlog, 0, &r, NULL,
+                          err[0] ? err : "backup failed");
         }
         free(bag_path);
         free(tmp_path);

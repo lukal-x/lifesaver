@@ -1079,4 +1079,46 @@ validate_bag "$T/resumedest/$RSNAP"
 [ -z "$(ls -a "$T/resumedest" | grep '^\.tmp-' || true)" ] || fail "temp left after partial resume"
 [ -z "$(find "$T/resumedest/$RSNAP/data" -name '.rsync-partial' -print)" ] || fail "rsync partial dir left in snapshot"
 
+# --- Logging and run summary ---
+mkdir -p "$T/logsrc/sub"
+printf 'log one\n' > "$T/logsrc/file.txt"
+printf 'log two\n' > "$T/logsrc/sub/file2.txt"
+LOGDEST="user1@127.0.0.1:$T/logdest"
+LOGDIR="$T/logs"
+run_ok backup --log-dir "$LOGDIR" "$T/logsrc" "$LOGDEST"
+LOGFILE=$(find "$LOGDIR" -name '*.log' | head -n 1)
+[ -n "$LOGFILE" ] && [ -f "$LOGFILE" ] || fail "log dir file missing"
+grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z backup start ' "$LOGFILE" || fail "log start line: $(cat "$LOGFILE")"
+grep -q 'source=' "$LOGFILE" || fail "log missing source"
+grep -q 'destination=' "$LOGFILE" || fail "log missing destination"
+grep -q 'status=ok' "$LOGFILE" || fail "log missing ok status"
+grep -q 'outcome=success' "$LOGFILE" || fail "log missing success outcome"
+grep -q 'files=2' "$LOGFILE" || fail "log missing summary counts"
+grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z backup finish ' "$LOGFILE" || fail "log finish line missing"
+
+mkdir -p "$T/logfailsrc"
+printf 'ok\n' > "$T/logfailsrc/f.txt"
+ln -s missing-target "$T/logfailsrc/dangling"
+LOGDIR2="$T/logs2"
+run_fail backup --log-dir "$LOGDIR2" "$T/logfailsrc" "user1@127.0.0.1:$T/logfaildest"
+LOGFILE2=$(find "$LOGDIR2" -name '*.log' | head -n 1)
+[ -n "$LOGFILE2" ] && [ -f "$LOGFILE2" ] || fail "failure log file missing"
+grep -q 'status=error' "$LOGFILE2" || fail "failure log status: $(cat "$LOGFILE2")"
+grep -q 'outcome=failure' "$LOGFILE2" || fail "failure log outcome"
+grep -q 'error=' "$LOGFILE2" || fail "failure log error missing"
+
+LOGDEST2="user1@127.0.0.1:$T/logdest2"
+run_ok backup --log-to-destination "$T/logsrc" "$LOGDEST2"
+RLOG=$(find "$T/logdest2/.lifesaver" -name '*.log' | head -n 1)
+[ -n "$RLOG" ] && [ -f "$RLOG" ] || fail "remote log missing in destination"
+grep -q 'status=ok' "$RLOG" || fail "remote log status"
+grep -q 'outcome=success' "$RLOG" || fail "remote log outcome"
+grep -q 'source=' "$RLOG" || fail "remote log source"
+run_ok list "$LOGDEST2"
+[ "$(wc -l < "$OUT" | tr -d ' ')" = "1" ] || fail "remote log affected snapshot list"
+
+[ -f "$T/home/.lifesaver/photos.log" ] || fail "per-job default log missing"
+grep -q 'job=photos' "$T/home/.lifesaver/photos.log" || fail "per-job default log job"
+grep -q 'outcome=success' "$T/home/.lifesaver/photos.log" || fail "per-job default log outcome"
+
 echo "test: OK"
