@@ -25,6 +25,11 @@ done
 command -v ssh-keygen >/dev/null 2>&1 || {
     echo "leakcheck: ssh-keygen not found" >&2; exit 2;
 }
+for c in rsync ssh; do
+    command -v "$c" >/dev/null 2>&1 || {
+        echo "leakcheck: $c not found" >&2; exit 2;
+    }
+done
 command -v ssh-agent >/dev/null 2>&1 || {
     echo "leakcheck: ssh-agent not found" >&2; exit 2;
 }

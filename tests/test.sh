@@ -22,7 +22,7 @@ for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server \
 done
 [ -n "$SFTPSERVER" ] || { echo "test: sftp-server not found" >&2; exit 2; }
 
-for c in ssh-keygen ssh-agent ssh-add python3; do
+for c in ssh-keygen ssh-agent ssh-add rsync ssh python3; do
     command -v "$c" >/dev/null 2>&1 || {
         echo "test: $c not found" >&2; exit 2;
     }
@@ -234,6 +234,27 @@ diff -r "$T/expect1/sub" "$T/out/subdir/sub" >/dev/null || fail "subdir restore 
 [ "$(stat -c '%a' "$T/out/subdir/sub")" = "750" ] || fail "subdir restore mode wrong"
 [ "$(stat -c '%Y' "$T/out/subdir/sub")" = "$(stat -c '%Y' "$T/expect1/sub")" ] || fail "subdir restore mtime wrong"
 
+# --- Symlink backup and restore ---
+mkdir -p "$T/symsrc"
+printf 'target data\n' > "$T/symsrc/file.txt"
+ln -s file.txt "$T/symsrc/link.txt"
+run_ok backup "$T/symsrc" "$DEST"
+run_ok list "$DEST"
+S3=$(sed -n '1p' "$OUT")
+validate_bag "$T/dest/$S3"
+[ -L "$T/dest/$S3/data/link.txt" ] || fail "symlink not stored as symlink"
+[ "$(readlink "$T/dest/$S3/data/link.txt")" = "file.txt" ] || fail "symlink target wrong in snapshot"
+run_ok list "$DEST" "$S3"
+EXPECT3=$(printf '%s\n%s' 'file.txt' 'link.txt')
+[ "$(cat "$OUT")" = "$EXPECT3" ] || fail "symlink snapshot listing: $(cat "$OUT")"
+run_ok restore "$DEST" "$S3" "$T/out/symwhole"
+[ -L "$T/out/symwhole/link.txt" ] || fail "symlink not restored as symlink"
+[ "$(readlink "$T/out/symwhole/link.txt")" = "file.txt" ] || fail "restored symlink target wrong"
+[ "$(cat "$T/out/symwhole/link.txt")" = "target data" ] || fail "restored symlink content wrong"
+run_ok restore "$DEST" "$S3" "link.txt" "$T/out/symsingle"
+[ -L "$T/out/symsingle/link.txt" ] || fail "single symlink not restored as symlink"
+[ "$(readlink "$T/out/symsingle/link.txt")" = "file.txt" ] || fail "single symlink target wrong"
+
 # --- Failure: missing snapshot ---
 run_fail restore "$DEST" "1999-01-01_000000" "$T/out/missing"
 grep -qi 'snapshot not found' "$ERR" || fail "missing snapshot error: $(cat "$ERR")"
@@ -255,7 +276,7 @@ grep -qi 'host key mismatch' "$ERR" || fail "bad host key error: $(cat "$ERR")"
 # --- Failure: failed backup leaves no temp/partial snapshot ---
 mkdir -p "$T/failsrc"
 printf 'ok\n' > "$T/failsrc/f.txt"
-ln -s f.txt "$T/failsrc/link.txt"
+ln -s missing-target "$T/failsrc/dangling.txt"
 BEFORE=$(ls -a "$T/dest" | sort)
 run_fail backup "$T/failsrc" "$DEST"
 AFTER=$(ls -a "$T/dest" | sort)

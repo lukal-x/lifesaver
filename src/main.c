@@ -106,8 +106,8 @@ int main(int argc, char **argv)
         struct transfer_stats stats;
         memset(&stats, 0, sizeof(stats));
         if(rc == 0) {
-            rc = transfer_tree(&r, argv[2], tmp_path, prev_path, &stats,
-                               err, sizeof(err));
+            rc = transfer_tree(&r, &d, argv[2], tmp_path, prev_path,
+                               &stats, err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
         }

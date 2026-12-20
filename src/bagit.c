@@ -204,7 +204,7 @@ static int mirror_tree(const char *src_dir, const char *dst_dir,
             else
                 rc = mirror_tree(src, dst, err, errlen);
         }
-        else if(S_ISREG(st.st_mode)) {
+        else if(S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
             if(symlink(src, dst) != 0) {
                 set_err(err, errlen, "cannot symlink %s: %s",
                         dst, strerror(errno));

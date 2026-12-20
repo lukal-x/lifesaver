@@ -2,7 +2,7 @@
 
 #include "transfer.h"
 
-#include <dirent.h>
+#include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void set_err(char *err, size_t errlen, const char *fmt, ...)
@@ -38,325 +39,199 @@ static char *path_join(const char *a, const char *b)
     return out;
 }
 
-static int sftp_error(LIBSSH2_SFTP *sftp, const char *what, const char *path,
-                      char *err, size_t errlen)
+static int run_capture(char *const argv[], char **out, int *exit_status,
+                       char *err, size_t errlen)
 {
-    set_err(err, errlen, "%s %s: SFTP error %lu",
-            what, path, libssh2_sftp_last_error(sftp));
-    return -1;
-}
+    int fds[2];
+    if(pipe(fds) != 0) {
+        set_err(err, errlen, "cannot create pipe: %s", strerror(errno));
+        return -1;
+    }
+    pid_t pid = fork();
+    if(pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        set_err(err, errlen, "cannot fork rsync: %s", strerror(errno));
+        return -1;
+    }
+    if(pid == 0) {
+        close(fds[0]);
+        if(dup2(fds[1], STDOUT_FILENO) < 0 ||
+           dup2(fds[1], STDERR_FILENO) < 0) {
+            _exit(127);
+        }
+        if(fds[1] > STDERR_FILENO)
+            close(fds[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
 
-static int ensure_remote_dir(LIBSSH2_SFTP *sftp, const char *path,
-                             char *err, size_t errlen)
-{
-    LIBSSH2_SFTP_ATTRIBUTES attrs;
-    if(libssh2_sftp_stat(sftp, path, &attrs) == 0) {
-        if((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
-           !LIBSSH2_SFTP_S_ISDIR(attrs.permissions)) {
-            set_err(err, errlen, "not a directory: %s", path);
+    close(fds[1]);
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if(!buf) {
+        close(fds[0]);
+        waitpid(pid, NULL, 0);
+        set_err(err, errlen, "out of memory");
+        return -1;
+    }
+    for(;;) {
+        if(len + 1024 + 1 > cap) {
+            size_t ncap = cap * 2;
+            char *nbuf = realloc(buf, ncap);
+            if(!nbuf) {
+                free(buf);
+                close(fds[0]);
+                waitpid(pid, NULL, 0);
+                set_err(err, errlen, "out of memory");
+                return -1;
+            }
+            buf = nbuf;
+            cap = ncap;
+        }
+        ssize_t n = read(fds[0], buf + len, cap - len - 1);
+        if(n < 0) {
+            if(errno == EINTR)
+                continue;
+            set_err(err, errlen, "cannot read rsync output: %s",
+                    strerror(errno));
+            free(buf);
+            close(fds[0]);
+            waitpid(pid, NULL, 0);
             return -1;
         }
-        return 0;
+        if(n == 0)
+            break;
+        len += (size_t)n;
     }
-    if(libssh2_sftp_mkdir(sftp, path,
-                          LIBSSH2_SFTP_S_IRWXU | LIBSSH2_SFTP_S_IRGRP |
-                          LIBSSH2_SFTP_S_IXGRP | LIBSSH2_SFTP_S_IROTH |
-                          LIBSSH2_SFTP_S_IXOTH) == 0)
-        return 0;
-    if(libssh2_sftp_stat(sftp, path, &attrs) == 0)
-        return 0;
-    return sftp_error(sftp, "cannot create directory", path, err, errlen);
+    close(fds[0]);
+    buf[len] = '\0';
+
+    int status = 0;
+    while(waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
+    *out = buf;
+    if(WIFEXITED(status))
+        *exit_status = WEXITSTATUS(status);
+    else if(WIFSIGNALED(status))
+        *exit_status = 128 + WTERMSIG(status);
+    else
+        *exit_status = 1;
+    return 0;
 }
 
-static char *shell_quote(const char *s)
+static const char *find_line(const char *out, const char *prefix)
 {
-    size_t len = 2;
-    for(const char *p = s; *p; p++)
-        len += (*p == '\'') ? 4 : 1;
+    size_t plen = strlen(prefix);
+    const char *p = out;
+    while(p && *p) {
+        if(strncmp(p, prefix, plen) == 0)
+            return p;
+        const char *nl = strchr(p, '\n');
+        p = nl ? nl + 1 : NULL;
+    }
+    return NULL;
+}
+
+static unsigned long parse_after(const char *line, const char *label)
+{
+    if(!line)
+        return 0;
+    const char *p = strstr(line, label);
+    if(!p)
+        return 0;
+    p += strlen(label);
+    while(*p && !isdigit((unsigned char)*p))
+        p++;
+    return strtoul(p, NULL, 10);
+}
+
+static unsigned long parse_number_line(const char *out, const char *prefix)
+{
+    const char *line = find_line(out, prefix);
+    if(!line)
+        return 0;
+    const char *colon = strchr(line, ':');
+    if(!colon)
+        return 0;
+    colon++;
+    while(*colon && !isdigit((unsigned char)*colon))
+        colon++;
+    return strtoul(colon, NULL, 10);
+}
+
+static unsigned long long parse_size_line(const char *out, const char *prefix)
+{
+    const char *line = find_line(out, prefix);
+    if(!line)
+        return 0;
+    const char *colon = strchr(line, ':');
+    if(!colon)
+        return 0;
+    colon++;
+    while(*colon && isspace((unsigned char)*colon))
+        colon++;
+    char *end = NULL;
+    double value = strtod(colon, &end);
+    if(end == colon)
+        return 0;
+    while(*end && isspace((unsigned char)*end))
+        end++;
+    if(*end == 'K' || *end == 'k')
+        value *= 1024.0;
+    else if(*end == 'M' || *end == 'm')
+        value *= 1024.0 * 1024.0;
+    else if(*end == 'G' || *end == 'g')
+        value *= 1024.0 * 1024.0 * 1024.0;
+    if(value < 0)
+        return 0;
+    return (unsigned long long)value;
+}
+
+static char *trim_trailing_slash(const char *path)
+{
+    size_t len = strlen(path);
+    while(len > 1 && path[len - 1] == '/')
+        len--;
     char *out = malloc(len + 1);
     if(!out)
         return NULL;
-    char *w = out;
-    *w++ = '\'';
-    for(const char *p = s; *p; p++) {
-        if(*p == '\'') {
-            memcpy(w, "'\\''", 4);
-            w += 4;
-        }
-        else
-            *w++ = *p;
-    }
-    *w++ = '\'';
-    *w = '\0';
+    memcpy(out, path, len);
+    out[len] = '\0';
     return out;
 }
 
-/* libssh2 has no SFTP hardlink API, so use a short exec channel running ln. */
-static int remote_hardlink(LIBSSH2_SESSION *session, const char *target,
-                           const char *linkpath, char *err, size_t errlen)
+static char *remote_absolute(LIBSSH2_SFTP *sftp, const char *path)
 {
-    char *qt = shell_quote(target);
-    char *ql = shell_quote(linkpath);
-    if(!qt || !ql) {
-        free(qt);
-        free(ql);
-        set_err(err, errlen, "out of memory");
-        return -1;
-    }
-    size_t clen = 6 + strlen(qt) + 1 + strlen(ql) + 1;
-    char *cmd = malloc(clen);
-    if(!cmd) {
-        free(qt);
-        free(ql);
-        set_err(err, errlen, "out of memory");
-        return -1;
-    }
-    snprintf(cmd, clen, "ln -- %s %s", qt, ql);
-    free(qt);
-    free(ql);
-
-    LIBSSH2_CHANNEL *ch = libssh2_channel_open_session(session);
-    if(!ch) {
-        set_err(err, errlen, "cannot open SSH channel for hardlink");
-        free(cmd);
-        return -1;
-    }
-    libssh2_channel_handle_extended_data2(
-        ch, LIBSSH2_CHANNEL_EXTENDED_DATA_IGNORE);
-
-    int rc = libssh2_channel_exec(ch, cmd);
-    if(rc) {
-        set_err(err, errlen, "cannot run remote hardlink command (%d)", rc);
-        libssh2_channel_free(ch);
-        free(cmd);
-        return -1;
-    }
-
-    char buf[256];
-    ssize_t n;
-    while((n = libssh2_channel_read(ch, buf, sizeof(buf))) > 0)
-        ;
-    int read_err = (n < 0 && n != LIBSSH2_ERROR_EAGAIN);
-
-    libssh2_channel_close(ch);
-    int exitcode = libssh2_channel_get_exit_status(ch);
-    libssh2_channel_free(ch);
-    free(cmd);
-
-    if(read_err || exitcode != 0) {
-        set_err(err, errlen, "remote hardlink %s -> %s failed (exit %d)",
-                target, linkpath, exitcode);
-        return -1;
-    }
-    return 0;
+    char resolved[4096];
+    int n = libssh2_sftp_realpath(sftp, path, resolved, sizeof(resolved));
+    if(n > 0)
+        return strdup(resolved);
+    return strdup(path);
 }
 
-static int set_remote_file_attrs(LIBSSH2_SFTP *sftp, const char *path,
-                                const struct stat *st,
-                                char *err, size_t errlen)
+static void tail_error(char *err, size_t errlen, const char *out)
 {
-    LIBSSH2_SFTP_ATTRIBUTES attrs;
-    memset(&attrs, 0, sizeof(attrs));
-    attrs.flags = LIBSSH2_SFTP_ATTR_ACMODTIME |
-                  LIBSSH2_SFTP_ATTR_PERMISSIONS;
-    attrs.atime = (unsigned long)st->st_atime;
-    attrs.mtime = (unsigned long)st->st_mtime;
-    attrs.permissions = (unsigned long)(st->st_mode & 0777);
-    if(libssh2_sftp_setstat(sftp, path, &attrs) != 0)
-        return sftp_error(sftp, "cannot set attributes on", path,
-                          err, errlen);
-    return 0;
+    size_t len = strlen(out);
+    const char *tail = out;
+    if(len > 300)
+        tail = out + len - 300;
+    char clean[400];
+    size_t j = 0;
+    for(size_t i = 0; tail[i] && j + 1 < sizeof(clean); i++) {
+        char c = tail[i];
+        clean[j++] = (c == '\n' || c == '\r') ? ' ' : c;
+    }
+    clean[j] = '\0';
+    while(j > 0 && isspace((unsigned char)clean[j - 1]))
+        clean[--j] = '\0';
+    set_err(err, errlen, "rsync failed: %s", clean);
 }
 
-static int upload_file(LIBSSH2_SFTP *sftp, const char *local_path,
-                       const char *remote_path, const struct stat *st,
-                       char *err, size_t errlen)
-{
-    FILE *fp = fopen(local_path, "rb");
-    if(!fp) {
-        set_err(err, errlen, "cannot open %s: %s", local_path, strerror(errno));
-        return -1;
-    }
-
-    LIBSSH2_SFTP_HANDLE *handle = libssh2_sftp_open(
-        sftp, remote_path,
-        LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC,
-        LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR |
-        LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH);
-    if(!handle) {
-        fclose(fp);
-        return sftp_error(sftp, "cannot create", remote_path, err, errlen);
-    }
-
-    char buf[32768];
-    int rc = 0;
-    size_t nread;
-    while((nread = fread(buf, 1, sizeof(buf), fp)) > 0) {
-        size_t off = 0;
-        while(off < nread) {
-            ssize_t n = libssh2_sftp_write(handle, buf + off, nread - off);
-            if(n < 0) {
-                set_err(err, errlen, "cannot write %s: SFTP error %ld",
-                        remote_path, (long)n);
-                rc = -1;
-                break;
-            }
-            if(n == 0) {
-                set_err(err, errlen, "cannot write %s: short write",
-                        remote_path);
-                rc = -1;
-                break;
-            }
-            off += (size_t)n;
-        }
-        if(rc != 0)
-            break;
-    }
-    if(rc == 0 && ferror(fp)) {
-        set_err(err, errlen, "cannot read %s: %s", local_path, strerror(errno));
-        rc = -1;
-    }
-    fclose(fp);
-
-    int close_rc = libssh2_sftp_close(handle);
-    if(rc == 0 && close_rc)
-        return sftp_error(sftp, "cannot close", remote_path, err, errlen);
-    if(rc != 0)
-        return rc;
-
-    return set_remote_file_attrs(sftp, remote_path, st, err, errlen);
-}
-
-struct walk_ctx {
-    struct remote *r;
-    char *dest_data;
-    char *prev_data;
-    struct transfer_stats *stats;
-    char *err;
-    size_t errlen;
-};
-
-static int unchanged_since_prev(struct walk_ctx *ctx, const char *prev_path,
-                                const struct stat *st)
-{
-    if(!prev_path)
-        return 0;
-    LIBSSH2_SFTP_ATTRIBUTES pa;
-    memset(&pa, 0, sizeof(pa));
-    if(libssh2_sftp_stat(ctx->r->sftp, prev_path, &pa) != 0)
-        return 0;
-    if((pa.flags & (LIBSSH2_SFTP_ATTR_SIZE |
-                    LIBSSH2_SFTP_ATTR_ACMODTIME)) !=
-       (LIBSSH2_SFTP_ATTR_SIZE | LIBSSH2_SFTP_ATTR_ACMODTIME))
-        return 0;
-    return (libssh2_uint64_t)st->st_size == pa.filesize &&
-           (unsigned long)st->st_mtime == pa.mtime;
-}
-
-static int walk_dir(struct walk_ctx *ctx, const char *local_dir,
-                    const char *rel_prefix)
-{
-    DIR *dir = opendir(local_dir);
-    if(!dir) {
-        set_err(ctx->err, ctx->errlen, "cannot open directory %s: %s",
-                local_dir, strerror(errno));
-        return -1;
-    }
-
-    struct dirent *de;
-    int rc = 0;
-    while(rc == 0 && (de = readdir(dir)) != NULL) {
-        if(strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-            continue;
-
-        char *local_path = path_join(local_dir, de->d_name);
-        char *rel = (rel_prefix && *rel_prefix)
-                      ? path_join(rel_prefix, de->d_name)
-                      : strdup(de->d_name);
-        if(!local_path || !rel) {
-            free(local_path);
-            free(rel);
-            set_err(ctx->err, ctx->errlen, "out of memory");
-            rc = -1;
-            break;
-        }
-
-        struct stat st;
-        if(lstat(local_path, &st) != 0) {
-            set_err(ctx->err, ctx->errlen, "cannot stat %s: %s",
-                    local_path, strerror(errno));
-            free(local_path);
-            free(rel);
-            rc = -1;
-            break;
-        }
-
-        if(S_ISDIR(st.st_mode)) {
-            char *dest_dir = path_join(ctx->dest_data, rel);
-            if(!dest_dir) {
-                set_err(ctx->err, ctx->errlen, "out of memory");
-                free(local_path);
-                free(rel);
-                rc = -1;
-                break;
-            }
-            if(ensure_remote_dir(ctx->r->sftp, dest_dir,
-                                 ctx->err, ctx->errlen) != 0)
-                rc = -1;
-            if(rc == 0)
-                rc = walk_dir(ctx, local_path, rel);
-            if(rc == 0)
-                rc = set_remote_file_attrs(ctx->r->sftp, dest_dir, &st,
-                                           ctx->err, ctx->errlen);
-            free(dest_dir);
-        }
-        else if(S_ISREG(st.st_mode)) {
-            char *dest_path = path_join(ctx->dest_data, rel);
-            char *prev_path = ctx->prev_data
-                                ? path_join(ctx->prev_data, rel)
-                                : NULL;
-            if(!dest_path || (ctx->prev_data && !prev_path)) {
-                set_err(ctx->err, ctx->errlen, "out of memory");
-                rc = -1;
-            }
-            else if(unchanged_since_prev(ctx, prev_path, &st)) {
-                if(remote_hardlink(ctx->r->session, prev_path, dest_path,
-                                   ctx->err, ctx->errlen) != 0)
-                    rc = -1;
-                else {
-                    ctx->stats->files++;
-                    ctx->stats->hardlinked++;
-                }
-            }
-            else {
-                if(upload_file(ctx->r->sftp, local_path, dest_path, &st,
-                               ctx->err, ctx->errlen) != 0)
-                    rc = -1;
-                else {
-                    ctx->stats->files++;
-                    ctx->stats->transferred++;
-                    ctx->stats->bytes += (unsigned long long)st.st_size;
-                }
-            }
-            free(dest_path);
-            free(prev_path);
-        }
-        else {
-            set_err(ctx->err, ctx->errlen,
-                    "unsupported file type in source: %s", local_path);
-            rc = -1;
-        }
-
-        free(local_path);
-        free(rel);
-    }
-
-    closedir(dir);
-    return rc;
-}
-
-int transfer_tree(struct remote *r, const char *local_root,
-                  const char *bag_path, const char *prev_bag_path,
+int transfer_tree(struct remote *r, const struct dest *d,
+                  const char *local_root, const char *bag_path,
+                  const char *prev_bag_path,
                   struct transfer_stats *stats, char *err, size_t errlen)
 {
     struct transfer_stats local_stats;
@@ -374,30 +249,150 @@ int transfer_tree(struct remote *r, const char *local_root,
         return -1;
     }
 
-    char *dest_data = path_join(bag_path, "data");
+    size_t rlen = strlen(local_root);
+    int need_slash = rlen == 0 || local_root[rlen - 1] != '/';
+    char *src_arg = malloc(rlen + (size_t)need_slash + 1);
+    if(!src_arg) {
+        set_err(err, errlen, "out of memory");
+        return -1;
+    }
+    snprintf(src_arg, rlen + (size_t)need_slash + 1, "%s%s",
+             local_root, need_slash ? "/" : "");
+
+    char *bag_trim = trim_trailing_slash(bag_path);
+    char *remote_dest = NULL;
     char *prev_data = NULL;
-    if(prev_bag_path)
-        prev_data = path_join(prev_bag_path, "data");
-    if(!dest_data || (prev_bag_path && !prev_data)) {
-        free(dest_data);
-        free(prev_data);
+    char *prev_abs = NULL;
+    char *link_opt = NULL;
+    if(!bag_trim) {
+        free(src_arg);
         set_err(err, errlen, "out of memory");
         return -1;
     }
 
-    int rc = ensure_remote_dir(r->sftp, dest_data, err, errlen);
-    struct walk_ctx ctx = {
-        .r = r,
-        .dest_data = dest_data,
-        .prev_data = prev_data,
-        .stats = stats,
-        .err = err,
-        .errlen = errlen,
-    };
-    if(rc == 0)
-        rc = walk_dir(&ctx, local_root, "");
+    char *dest_path = path_join(bag_trim, "data/");
+    if(!dest_path) {
+        free(src_arg);
+        free(bag_trim);
+        set_err(err, errlen, "out of memory");
+        return -1;
+    }
+    size_t dlen = strlen(d->user) + 1 + strlen(d->host) + 1 +
+                  strlen(dest_path) + 1;
+    remote_dest = malloc(dlen);
+    if(!remote_dest) {
+        free(src_arg);
+        free(bag_trim);
+        free(dest_path);
+        set_err(err, errlen, "out of memory");
+        return -1;
+    }
+    snprintf(remote_dest, dlen, "%s@%s:%s", d->user, d->host, dest_path);
+    free(dest_path);
 
-    free(dest_data);
+    if(prev_bag_path && *prev_bag_path) {
+        char *prev_trim = trim_trailing_slash(prev_bag_path);
+        prev_data = prev_trim ? path_join(prev_trim, "data") : NULL;
+        free(prev_trim);
+        if(!prev_data) {
+            free(src_arg);
+            free(bag_trim);
+            free(remote_dest);
+            set_err(err, errlen, "out of memory");
+            return -1;
+        }
+        prev_abs = remote_absolute(r->sftp, prev_data);
+        if(!prev_abs) {
+            free(src_arg);
+            free(bag_trim);
+            free(remote_dest);
+            free(prev_data);
+            set_err(err, errlen, "out of memory");
+            return -1;
+        }
+        size_t llen = strlen("--link-dest=") + strlen(prev_abs) + 1;
+        link_opt = malloc(llen);
+        if(!link_opt) {
+            free(src_arg);
+            free(bag_trim);
+            free(remote_dest);
+            free(prev_data);
+            free(prev_abs);
+            set_err(err, errlen, "out of memory");
+            return -1;
+        }
+        snprintf(link_opt, llen, "--link-dest=%s", prev_abs);
+    }
+
+    char ssh_cmd[1024];
+    const char *home = getenv("HOME");
+    if(home && *home) {
+        snprintf(ssh_cmd, sizeof(ssh_cmd),
+                 "ssh -p %d -o BatchMode=yes "
+                 "-o UserKnownHostsFile=%s/.ssh/known_hosts",
+                 d->port, home);
+    }
+    else {
+        snprintf(ssh_cmd, sizeof(ssh_cmd), "ssh -p %d -o BatchMode=yes",
+                 d->port);
+    }
+
+    char *argv[48];
+    int ac = 0;
+    argv[ac++] = "rsync";
+    argv[ac++] = "-D";
+    argv[ac++] = "--numeric-ids";
+    argv[ac++] = "--links";
+    argv[ac++] = "--hard-links";
+    argv[ac++] = "--one-file-system";
+    argv[ac++] = "--itemize-changes";
+    argv[ac++] = "--times";
+    argv[ac++] = "--recursive";
+    argv[ac++] = "--perms";
+    argv[ac++] = "--owner";
+    argv[ac++] = "--group";
+    argv[ac++] = "--stats";
+    argv[ac++] = "--human-readable";
+    argv[ac++] = "--delete";
+    argv[ac++] = "--compress";
+    if(link_opt)
+        argv[ac++] = link_opt;
+    argv[ac++] = "-e";
+    argv[ac++] = ssh_cmd;
+    argv[ac++] = "--";
+    argv[ac++] = src_arg;
+    argv[ac++] = remote_dest;
+    argv[ac] = NULL;
+
+    char *out = NULL;
+    int exit_status = 0;
+    int rc = run_capture(argv, &out, &exit_status, err, errlen);
+    if(rc == 0 && exit_status != 0) {
+        tail_error(err, errlen, out ? out : "");
+        rc = -1;
+    }
+    else if(rc == 0 && out) {
+        unsigned long reg = parse_after(
+            find_line(out, "Number of files:"), "reg: ");
+        unsigned long links = parse_after(
+            find_line(out, "Number of files:"), "link: ");
+        unsigned long transferred = parse_number_line(
+            out, "Number of regular files transferred:");
+        stats->files = reg + links;
+        stats->transferred = transferred;
+        if(prev_bag_path && stats->files > stats->transferred)
+            stats->hardlinked = stats->files - stats->transferred;
+        stats->bytes = parse_size_line(out, "Literal data:");
+        if(stats->files == 0)
+            stats->files = stats->transferred;
+    }
+
+    free(out);
+    free(src_arg);
+    free(bag_trim);
+    free(remote_dest);
     free(prev_data);
+    free(prev_abs);
+    free(link_opt);
     return rc;
 }

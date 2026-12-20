@@ -160,6 +160,34 @@ static int restore_file(LIBSSH2_SFTP *sftp, const char *remote_path,
     return 0;
 }
 
+static int restore_symlink(LIBSSH2_SFTP *sftp, const char *remote_path,
+                          const char *local_path,
+                          const LIBSSH2_SFTP_ATTRIBUTES *attrs,
+                          char *err, size_t errlen)
+{
+    char target[4096];
+    int n = libssh2_sftp_readlink(sftp, remote_path, target,
+                                  (unsigned int)sizeof(target));
+    if(n < 0)
+        return sftp_error(sftp, "cannot readlink", remote_path, err, errlen);
+    target[n] = '\0';
+    unlink(local_path);
+    if(symlink(target, local_path) != 0) {
+        set_err(err, errlen, "cannot create symlink %s: %s",
+                local_path, strerror(errno));
+        return -1;
+    }
+    if(attrs->flags & LIBSSH2_SFTP_ATTR_ACMODTIME) {
+        struct timespec times[2];
+        times[0].tv_sec = (time_t)attrs->atime;
+        times[0].tv_nsec = 0;
+        times[1].tv_sec = (time_t)attrs->mtime;
+        times[1].tv_nsec = 0;
+        utimensat(AT_FDCWD, local_path, times, AT_SYMLINK_NOFOLLOW);
+    }
+    return 0;
+}
+
 static int restore_dir(LIBSSH2_SFTP *sftp, const char *remote_dir,
                        const char *local_dir, char *err, size_t errlen)
 {
@@ -214,6 +242,11 @@ static int restore_dir(LIBSSH2_SFTP *sftp, const char *remote_dir,
                 LIBSSH2_SFTP_S_ISREG(attrs.permissions)) {
             rc = restore_file(sftp, remote_child, local_child,
                               &attrs, err, errlen);
+        }
+        else if((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
+                LIBSSH2_SFTP_S_ISLNK(attrs.permissions)) {
+            rc = restore_symlink(sftp, remote_child, local_child,
+                                 &attrs, err, errlen);
         }
         else {
             set_err(err, errlen, "unsupported entry type: %s", remote_child);
@@ -393,6 +426,14 @@ int restore_snapshot_path(struct remote *r, const char *base_path,
         if(ensure_parent_dir(local_target, err, errlen) == 0)
             rc = restore_file(r->sftp, remote_path, local_target,
                               &attrs, err, errlen);
+        else
+            rc = -1;
+    }
+    else if((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
+            LIBSSH2_SFTP_S_ISLNK(attrs.permissions)) {
+        if(ensure_parent_dir(local_target, err, errlen) == 0)
+            rc = restore_symlink(r->sftp, remote_path, local_target,
+                                 &attrs, err, errlen);
         else
             rc = -1;
     }
