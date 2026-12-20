@@ -785,4 +785,81 @@ run_ok restore "$SYMDEST" "$SYMSNAP" "a.txt" "$T/out/symsingle"
 unset PASSPHRASE
 unset GNUPGHOME
 
+# --- Named jobs config file and configtest ---
+TAB=$(printf '\t')
+CFG="$T/lifesaver.conf"
+KEYID=${KEYID:-TESTKEY}
+{
+    printf 'config_version%s1\n' "$TAB"
+    printf 'exclude%s*.bak\n' "$TAB"
+    printf 'job%sphotos%s%s%suser1@127.0.0.1:%s%sexclude=*.tmp%sexclude_from=%s%sarchive%skeep=7%sstrategy=1:1 30:7 365:30%sbwlimit=500\n' \
+        "$TAB" "$TAB" "$T/encsrc" "$TAB" "$T/cfgdest" "$TAB" "$TAB" "$T/excludes.txt" "$TAB" "$TAB" "$TAB" "$TAB"
+    printf 'job%sdocs%s%s%suser1@127.0.0.1:%s%sencrypt_key=%s%sarchive%skeep=3\n' \
+        "$TAB" "$TAB" "$T/exsrc" "$TAB" "$T/cfgdest2" "$TAB" "$KEYID" "$TAB" "$TAB"
+    printf 'job%sblock\n' "$TAB"
+    printf 'source%s%s\n' "$TAB" "$T/src"
+    printf 'destination%suser1@127.0.0.1:%s\n' "$TAB" "$T/cfgdest3"
+    printf 'archive\n'
+    printf 'exclude%s*.log\n' "$TAB"
+    printf 'keep%s5\n' "$TAB"
+} > "$CFG"
+
+run_ok -c "$CFG" configtest
+[ "$(cat "$OUT")" = "Syntax OK" ] || fail "configtest output: $(cat "$OUT")"
+run_ok configtest "$CFG"
+[ "$(cat "$OUT")" = "Syntax OK" ] || fail "configtest positional output: $(cat "$OUT")"
+run_ok -c "$CFG" jobs
+[ "$(wc -l < "$OUT" | tr -d ' ')" = "3" ] || fail "jobs count: $(cat "$OUT")"
+grep -q 'photos' "$OUT" || fail "jobs missing photos"
+grep -q "$T/encsrc" "$OUT" || fail "jobs missing photos source"
+grep -q 'exclude=\*.tmp' "$OUT" || fail "jobs missing exclude"
+grep -q 'exclude=\*.bak' "$OUT" || fail "jobs missing global exclude"
+grep -q 'keep=7' "$OUT" || fail "jobs missing keep"
+grep -q 'strategy=1:1 30:7 365:30' "$OUT" || fail "jobs missing strategy"
+grep -q 'bwlimit=500' "$OUT" || fail "jobs missing bwlimit"
+grep -q "$T/cfgdest3" "$OUT" || fail "jobs missing block job destination"
+grep -q 'exclude=\*.log' "$OUT" || fail "jobs missing block exclude"
+
+printf 'config_version 1\njob%sp%s/tmp%suser1@127.0.0.1:/tmp/x\n' "$TAB" "$TAB" "$TAB" > "$T/bad_space.conf"
+run_fail configtest "$T/bad_space.conf"
+grep -qi 'missing tabs' "$ERR" || fail "configtest space error: $(cat "$ERR")"
+
+printf 'job%sp%s/tmp%suser1@127.0.0.1:/tmp/x\n' "$TAB" "$TAB" "$TAB" > "$T/bad_noversion.conf"
+run_fail configtest "$T/bad_noversion.conf"
+grep -qi 'config_version was not defined' "$ERR" || fail "configtest noversion: $(cat "$ERR")"
+
+printf 'config_version%s1\njob%sp%s/tmp%suser1@127.0.0.1:/tmp/x\njob%sp%s/tmp%suser1@127.0.0.1:/tmp/y\n' \
+    "$TAB" "$TAB" "$TAB" "$TAB" "$TAB" "$TAB" "$TAB" "$TAB" > "$T/bad_dup.conf"
+run_fail configtest "$T/bad_dup.conf"
+grep -qi 'duplicate job name' "$ERR" || fail "configtest duplicate: $(cat "$ERR")"
+
+printf 'config_version%s1\njob%sp%sdestination=user1@127.0.0.1:/tmp/x\n' "$TAB" "$TAB" "$TAB" > "$T/bad_nosource.conf"
+run_fail configtest "$T/bad_nosource.conf"
+grep -qi 'no source path' "$ERR" || fail "configtest nosource: $(cat "$ERR")"
+
+printf 'config_version%s1\njob%sp%s/tmp%snohost\n' "$TAB" "$TAB" "$TAB" "$TAB" > "$T/bad_dest.conf"
+run_fail configtest "$T/bad_dest.conf"
+grep -qi 'invalid destination' "$ERR" || fail "configtest baddest: $(cat "$ERR")"
+
+printf 'config_version%s1\njob%sp%s/tmp%suser1@127.0.0.1:/tmp/x%sencrypt\n' "$TAB" "$TAB" "$TAB" "$TAB" "$TAB" > "$T/bad_encrypt.conf"
+run_fail configtest "$T/bad_encrypt.conf"
+grep -qi 'encryption requires archive' "$ERR" || fail "configtest encrypt: $(cat "$ERR")"
+
+printf 'config_version%s1\njob%sp%s/tmp%suser1@127.0.0.1:/tmp/x%sexclude=*.tmp%skeep=0\n' "$TAB" "$TAB" "$TAB" "$TAB" "$TAB" "$TAB" > "$T/bad_keep.conf"
+run_fail configtest "$T/bad_keep.conf"
+grep -qi 'keep must be at least 1' "$ERR" || fail "configtest keep: $(cat "$ERR")"
+
+printf 'config_version%s1\njob%sp%s/tmp%suser1@127.0.0.1:/tmp/x%sstrategy=1:1 bad\n' "$TAB" "$TAB" "$TAB" "$TAB" "$TAB" > "$T/bad_strategy.conf"
+run_fail configtest "$T/bad_strategy.conf"
+grep -qi 'invalid retention strategy' "$ERR" || fail "configtest strategy: $(cat "$ERR")"
+
+printf 'config_version%s1\nfrobnicate%s1\njob%sp%s/tmp%suser1@127.0.0.1:/tmp/x\n' "$TAB" "$TAB" "$TAB" "$TAB" "$TAB" > "$T/bad_unknown.conf"
+run_fail configtest "$T/bad_unknown.conf"
+grep -qi 'unknown directive' "$ERR" || fail "configtest unknown: $(cat "$ERR")"
+
+run_fail -c "$T/does-not-exist.conf" configtest
+grep -qi 'does not exist' "$ERR" || fail "configtest missing file: $(cat "$ERR")"
+
+run_fail -c "$T/bad_noversion.conf" jobs
+
 echo "test: OK"

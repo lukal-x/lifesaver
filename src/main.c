@@ -9,6 +9,7 @@
 #include "bagit.h"
 #include "archive.h"
 #include "cleanup.h"
+#include "config.h"
 #include "diff.h"
 #include "inspect.h"
 #include "lock.h"
@@ -30,6 +31,8 @@ static int usage(void)
             "  lifesaver diff    <user@host:path> <snap1> <snap2>\n"
             "  lifesaver diff    <dir> <user@host:path> <snapshot>\n"
             "  lifesaver prune   <user@host:path> [--keep N | --strategy STR] [--dry-run]\n"
+            "  lifesaver [-c FILE] jobs              list configured backup jobs\n"
+            "  lifesaver [-c FILE] configtest        validate config file\n"
             "  lifesaver verify  <user@host:path> <snapshot>\n");
     return 2;
 }
@@ -63,8 +66,82 @@ int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
 
+    const char *config_path = getenv("LIFESAVER_CONFIG");
+    if(!config_path || !*config_path)
+        config_path = "/etc/lifesaver.conf";
+    char *clean_argv[256];
+    int clean_argc = 0;
+    if(argc > 256)
+        return usage();
+    clean_argv[clean_argc++] = argv[0];
+    for(int i = 1; i < argc; i++) {
+        if(strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--config") == 0) {
+            if(i + 1 >= argc)
+                return usage();
+            config_path = argv[++i];
+        }
+        else if(strncmp(argv[i], "--config=", 9) == 0) {
+            config_path = argv[i] + 9;
+        }
+        else {
+            if(clean_argc >= 256)
+                return usage();
+            clean_argv[clean_argc++] = argv[i];
+        }
+    }
+    argv = clean_argv;
+    argc = clean_argc;
+
     if(argc < 2)
         return usage();
+
+    if(strcmp(argv[1], "configtest") == 0) {
+        if(argc == 3)
+            config_path = argv[2];
+        else if(argc != 2)
+            return usage();
+        struct config cfg;
+        char cerr[256];
+        if(config_load(config_path, &cfg, cerr, sizeof(cerr)) != 0)
+            return 1;
+        printf("Syntax OK\n");
+        config_free(&cfg);
+        return 0;
+    }
+    if(strcmp(argv[1], "jobs") == 0) {
+        if(argc == 3)
+            config_path = argv[2];
+        else if(argc != 2)
+            return usage();
+        struct config cfg;
+        char cerr[256];
+        if(config_load(config_path, &cfg, cerr, sizeof(cerr)) != 0)
+            return 1;
+        for(size_t i = 0; i < cfg.job_count; i++) {
+            struct job *j = &cfg.jobs[i];
+            printf("%s\t%s\t%s", j->name, j->source ? j->source : "",
+                   j->destination ? j->destination : "");
+            if(j->archive)
+                printf("\tarchive");
+            if(j->encrypt)
+                printf("\tencrypt");
+            for(size_t k = 0; k < j->exclude_count; k++)
+                printf("\texclude=%s", j->excludes[k]);
+            for(size_t k = 0; k < j->exclude_from_count; k++)
+                printf("\texclude_from=%s", j->exclude_from[k]);
+            for(size_t k = 0; k < j->encrypt_key_count; k++)
+                printf("\tencrypt_key=%s", j->encrypt_keys[k]);
+            if(j->has_keep)
+                printf("\tkeep=%lu", j->keep);
+            if(j->strategy)
+                printf("\tstrategy=%s", j->strategy);
+            if(j->bwlimit)
+                printf("\tbwlimit=%s", j->bwlimit);
+            putchar('\n');
+        }
+        config_free(&cfg);
+        return 0;
+    }
 
     if(strcmp(argv[1], "backup") == 0) {
         int dry_run = 0;
