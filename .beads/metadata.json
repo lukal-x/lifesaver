@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "lifesaver",
+  "project_id": "0a3958e7-3937-4e12-9c91-b9aa3dabd52d"
+}
