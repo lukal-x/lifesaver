@@ -5,6 +5,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "bagit.h"
+#include "cleanup.h"
 #include "diff.h"
 #include "inspect.h"
 #include "lock.h"
@@ -149,6 +150,11 @@ int main(int argc, char **argv)
             }
             else
                 locked = 1;
+        }
+        if(rc == 0) {
+            rc = cleanup_stale_temps(&r, d.path, err, sizeof(err));
+            if(rc != 0)
+                fprintf(stderr, "lifesaver: %s\n", err);
         }
 
         char prev_name[512];

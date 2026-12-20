@@ -116,9 +116,12 @@ printf 'alpha\n' > "$T/src/a.txt"
 printf 'beta\n' > "$T/src/sub/b.txt"
 
 run_ls backup "$T/src" "$DEST"
+mkdir -p "$T/dest/.tmp-stale-123/data"
+printf 'junk\n' > "$T/dest/.tmp-stale-123/data/junk.txt"
 sleep 1
 printf 'alpha changed\n' > "$T/src/a.txt"
 run_ls backup "$T/src" "$DEST"
+[ ! -e "$T/dest/.tmp-stale-123" ] || { echo "leakcheck: stale temp not cleaned" >&2; exit 1; }
 
 run_ls list "$DEST"
 COUNT=$(wc -l < "$OUT" | tr -d ' ')

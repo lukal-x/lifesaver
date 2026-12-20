@@ -22,7 +22,7 @@ for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server \
 done
 [ -n "$SFTPSERVER" ] || { echo "test: sftp-server not found" >&2; exit 2; }
 
-for c in ssh-keygen ssh-agent ssh-add rsync ssh python3; do
+for c in ssh-keygen ssh-agent ssh-add rsync ssh python3 setsid; do
     command -v "$c" >/dev/null 2>&1 || {
         echo "test: $c not found" >&2; exit 2;
     }
@@ -497,5 +497,58 @@ wait "$BG" || { cat "$T/bg.out" "$T/bg.err" >&2; fail "background backup failed"
 run_ok list "$LOCKDEST2"
 [ "$(wc -l < "$OUT" | tr -d ' ')" = "1" ] || fail "concurrent backup snapshot count"
 validate_bag "$T/lockdest2/$(cat "$OUT")"
+
+# --- Stale temp cleanup preserves published snapshots ---
+STALEDEST="user1@127.0.0.1:$T/staledest"
+run_ok backup "$T/src" "$STALEDEST"
+run_ok list "$STALEDEST"
+KEPT_SNAP=$(cat "$OUT")
+mkdir -p "$T/staledest/.tmp-2000-01-01_000000-99999/data/sub"
+printf 'junk\n' > "$T/staledest/.tmp-2000-01-01_000000-99999/data/sub/junk.txt"
+printf 'stale\n' > "$T/staledest/.tmp-2000-01-01_000000-99999/bagit.txt"
+touch "$T/staledest/.tmp-orphan-file"
+run_ok backup "$T/src" "$STALEDEST"
+grep -qi 'removing stale temporary' "$ERR" || fail "stale temp cleanup not logged: $(cat "$ERR")"
+[ ! -e "$T/staledest/.tmp-2000-01-01_000000-99999" ] || fail "stale temp dir left"
+[ ! -e "$T/staledest/.tmp-orphan-file" ] || fail "stale temp file left"
+[ -d "$T/staledest/$KEPT_SNAP" ] || fail "stale cleanup removed published snapshot"
+validate_bag "$T/staledest/$KEPT_SNAP"
+[ -z "$(ls -a "$T/staledest" | grep '^\.tmp-' || true)" ] || fail "temp left after stale cleanup"
+
+# --- Killed backup: stale lock + temp recovered on next run ---
+INTDEST="user1@127.0.0.1:$T/intdest"
+LIFESAVER_SSH_PORT="$PORT" HOME="$T/home" \
+    SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \
+    setsid "$BIN" backup "$T/locksrc" "$INTDEST" >"$T/int.out" 2>"$T/int.err" &
+INT_BG=$!
+seen=0
+i=0
+while [ "$i" -lt 500 ]; do
+    if [ -f "$T/intdest/.lifesaver.lock" ] &&
+       ls -d "$T/intdest"/.tmp-* >/dev/null 2>&1; then
+        seen=1
+        break
+    fi
+    kill -0 "$INT_BG" 2>/dev/null || break
+    sleep 0.02
+    i=$((i + 1))
+done
+if [ "$seen" != "1" ]; then
+    kill -9 "-$INT_BG" 2>/dev/null || true
+    wait "$INT_BG" 2>/dev/null || true
+    fail "did not observe lock+temp during running backup: $(cat "$T/int.err" 2>/dev/null)"
+fi
+kill -9 "-$INT_BG" 2>/dev/null || true
+wait "$INT_BG" 2>/dev/null || true
+[ -f "$T/intdest/.lifesaver.lock" ] || fail "expected stale lock after kill"
+ls -d "$T/intdest"/.tmp-* >/dev/null 2>&1 || fail "expected stale temp after kill"
+run_ok backup "$T/locksrc" "$INTDEST"
+grep -qi 'removing stale lockfile' "$ERR" || fail "stale lock recovery missing: $(cat "$ERR")"
+grep -qi 'removing stale temporary' "$ERR" || fail "stale temp recovery missing: $(cat "$ERR")"
+[ ! -e "$T/intdest/.lifesaver.lock" ] || fail "lock left after interrupted recovery"
+[ -z "$(ls -a "$T/intdest" | grep '^\.tmp-' || true)" ] || fail "stale temp left after recovery"
+run_ok list "$INTDEST"
+[ "$(wc -l < "$OUT" | tr -d ' ')" = "1" ] || fail "interrupted recovery snapshot count"
+validate_bag "$T/intdest/$(cat "$OUT")"
 
 echo "test: OK"
