@@ -2,6 +2,7 @@
 
 #include "snapshot.h"
 
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +30,25 @@ void snapshot_bagging_date(time_t when, char *buf, size_t buflen)
     struct tm tm;
     localtime_r(&when, &tm);
     strftime(buf, buflen, "%Y-%m-%d", &tm);
+}
+
+char *snapshot_path_join(const char *base_path, const char *name)
+{
+    size_t blen = strlen(base_path);
+    while(blen > 1 && base_path[blen - 1] == '/')
+        blen--;
+    size_t nlen = strlen(name);
+    size_t plen = blen + 1 + nlen + 1;
+    char *out = malloc(plen);
+    if(!out)
+        return NULL;
+    if(blen == 1 && base_path[0] == '/')
+        snprintf(out, plen, "/%s", name);
+    else if(blen == 0)
+        snprintf(out, plen, "%s", name);
+    else
+        snprintf(out, plen, "%.*s/%s", (int)blen, base_path, name);
+    return out;
 }
 
 static int sftp_error(LIBSSH2_SFTP *sftp, const char *what, const char *path,
@@ -85,13 +105,9 @@ int bag_skeleton_create(LIBSSH2_SFTP *sftp, const char *bag_path,
         return sftp_error(sftp, "cannot create directory", bag_path,
                           err, errlen);
 
-    size_t blen = strlen(bag_path);
-    int need_slash = blen > 0 && bag_path[blen - 1] != '/';
-    size_t plen = blen + 1 + 128;
-
-    char *data_path = malloc(plen);
-    char *bagit_path = malloc(plen);
-    char *info_path = malloc(plen);
+    char *data_path = snapshot_path_join(bag_path, "data");
+    char *bagit_path = snapshot_path_join(bag_path, "bagit.txt");
+    char *info_path = snapshot_path_join(bag_path, "bag-info.txt");
     if(!data_path || !bagit_path || !info_path) {
         free(data_path);
         free(bagit_path);
@@ -99,11 +115,6 @@ int bag_skeleton_create(LIBSSH2_SFTP *sftp, const char *bag_path,
         set_err(err, errlen, "out of memory");
         return -1;
     }
-    snprintf(data_path, plen, "%s%sdata", bag_path, need_slash ? "/" : "");
-    snprintf(bagit_path, plen, "%s%sbagit.txt", bag_path,
-             need_slash ? "/" : "");
-    snprintf(info_path, plen, "%s%sbag-info.txt", bag_path,
-             need_slash ? "/" : "");
 
     int rc = 0;
     if(libssh2_sftp_mkdir(sftp, data_path,
@@ -146,24 +157,18 @@ out:
 int snapshot_create(struct remote *r, const char *base_path,
                     const char *name, time_t when, char *err, size_t errlen)
 {
-    size_t blen = strlen(base_path);
-    while(blen > 1 && base_path[blen - 1] == '/')
-        blen--;
-    size_t nlen = strlen(name);
-    size_t plen = blen + 1 + nlen + 1;
-    char *bag_path = malloc(plen);
+    char *bag_path = snapshot_path_join(base_path, name);
     if(!bag_path) {
         set_err(err, errlen, "out of memory");
         return -1;
     }
-    if(blen == 1 && base_path[0] == '/')
-        snprintf(bag_path, plen, "/%s", name);
-    else
-        snprintf(bag_path, plen, "%.*s/%s", (int)blen, base_path, name);
 
     /* Ensure the destination base directory exists. */
     LIBSSH2_SFTP_ATTRIBUTES attrs;
     if(libssh2_sftp_stat(r->sftp, base_path, &attrs) != 0) {
+        size_t blen = strlen(base_path);
+        while(blen > 1 && base_path[blen - 1] == '/')
+            blen--;
         char *base_copy = malloc(blen + 1);
         if(!base_copy) {
             free(bag_path);
@@ -190,4 +195,65 @@ int snapshot_create(struct remote *r, const char *base_path,
     int rc = bag_skeleton_create(r->sftp, bag_path, date, err, errlen);
     free(bag_path);
     return rc;
+}
+
+static int looks_like_snapshot(const char *name)
+{
+    if(strlen(name) < 10)
+        return 0;
+    for(int i = 0; i < 4; i++)
+        if(!isdigit((unsigned char)name[i]))
+            return 0;
+    if(name[4] != '-' || !isdigit((unsigned char)name[5]) ||
+       !isdigit((unsigned char)name[6]) || name[7] != '-' ||
+       !isdigit((unsigned char)name[8]) || !isdigit((unsigned char)name[9]))
+        return 0;
+    return 1;
+}
+
+int snapshot_find_previous(LIBSSH2_SFTP *sftp, const char *base_path,
+                           const char *current_name,
+                           char *out_name, size_t outlen)
+{
+    LIBSSH2_SFTP_HANDLE *dh = libssh2_sftp_opendir(sftp, base_path);
+    if(!dh)
+        return -1;
+
+    int found = 0;
+    char best[512];
+    best[0] = '\0';
+    char name[512];
+    LIBSSH2_SFTP_ATTRIBUTES attrs;
+    for(;;) {
+        ssize_t n = libssh2_sftp_readdir_ex(dh, name, sizeof(name),
+                                            NULL, 0, &attrs);
+        if(n == 0)
+            break;
+        if(n < 0) {
+            libssh2_sftp_closedir(dh);
+            return -1;
+        }
+        name[sizeof(name) - 1] = '\0';
+        if(strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+            continue;
+        if(current_name && strcmp(name, current_name) == 0)
+            continue;
+        if(!looks_like_snapshot(name))
+            continue;
+        if((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
+           !LIBSSH2_SFTP_S_ISDIR(attrs.permissions))
+            continue;
+        if(!found || strcmp(name, best) > 0) {
+            strncpy(best, name, sizeof(best) - 1);
+            best[sizeof(best) - 1] = '\0';
+            found = 1;
+        }
+    }
+    libssh2_sftp_closedir(dh);
+    if(found) {
+        if(strlen(best) + 1 > outlen)
+            return -1;
+        strcpy(out_name, best);
+    }
+    return found;
 }

@@ -1,9 +1,11 @@
+#include <stdlib.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include "snapshot.h"
 #include "ssh.h"
+#include "transfer.h"
 
 static int usage(void)
 {
@@ -54,11 +56,50 @@ int main(int argc, char **argv)
             dest_free(&d);
             return 1;
         }
-        fprintf(stderr, "lifesaver: created snapshot bag %s/%s\n",
-                d.path, name);
+        char *bag_path = snapshot_path_join(d.path, name);
+        char prev_name[512];
+        int has_prev = snapshot_find_previous(r.sftp, d.path, name,
+                                              prev_name, sizeof(prev_name));
+        char *prev_path = NULL;
+        if(has_prev > 0)
+            prev_path = snapshot_path_join(d.path, prev_name);
+        if(!bag_path || (has_prev > 0 && !prev_path)) {
+            fprintf(stderr, "lifesaver: out of memory\n");
+            free(bag_path);
+            free(prev_path);
+            remote_close(&r);
+            dest_free(&d);
+            return 1;
+        }
+
+        struct transfer_stats stats;
+        int rc = 0;
+        if(has_prev < 0) {
+            fprintf(stderr, "lifesaver: cannot list destination %s\n", d.path);
+            rc = -1;
+        }
+        else {
+            rc = transfer_tree(&r, argv[2], bag_path, prev_path, &stats,
+                               err, sizeof(err));
+            if(rc != 0)
+                fprintf(stderr, "lifesaver: %s\n", err);
+        }
+
+        if(rc == 0)
+            fprintf(stderr,
+                    "lifesaver: created snapshot bag %s/%s "
+                    "(%lu files, %lu transferred, %lu hardlinked, %llu bytes)\n",
+                    d.path, name, stats.files, stats.transferred,
+                    stats.hardlinked, stats.bytes);
+
+        free(bag_path);
+        free(prev_path);
         remote_close(&r);
         dest_free(&d);
-        fprintf(stderr, "lifesaver: backup not implemented yet\n");
+        if(rc != 0)
+            return 1;
+        fprintf(stderr,
+                "lifesaver: backup incomplete: manifests not implemented yet\n");
         return 1;
     }
     if(strcmp(argv[1], "restore") == 0) {
