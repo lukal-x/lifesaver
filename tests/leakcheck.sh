@@ -152,6 +152,8 @@ run_ls restore "$DEST" "$S2" "sub" "$T/out/subdir"
 [ "$(cat "$T/out/subdir/sub/b.txt")" = "beta" ] || { echo "leakcheck: bad subdirectory restore" >&2; exit 1; }
 [ ! -e "$T/out/subdir/a.txt" ] || { echo "leakcheck: subdirectory restore leaked sibling" >&2; exit 1; }
 
+run_ls prune --strategy "1:1 30:7 365:30" --dry-run "$DEST"
+[ ! -s "$OUT" ] || { echo "leakcheck: strategy prune unexpected output" >&2; exit 1; }
 run_ls prune --keep 1 "$DEST"
 [ ! -e "$T/dest/$S1" ] || { echo "leakcheck: prune did not delete old snapshot" >&2; exit 1; }
 [ -d "$T/dest/$S2" ] || { echo "leakcheck: prune deleted newest snapshot" >&2; exit 1; }

@@ -405,4 +405,43 @@ run_ok prune "$DEST" --keep 5
 [ "$(cat "$OUT")" = "" ] || fail "prune with keep > count printed: $(cat "$OUT")"
 [ -d "$T/dest/$S3" ] || fail "prune keep 5 removed newest"
 
+# --- Prune with age-based strategy buckets ---
+mkdate() {
+    python3 -c 'import datetime,sys; d=datetime.datetime.now()-datetime.timedelta(days=float(sys.argv[1])); print(d.strftime("%Y-%m-%d_%H%M%S"))' "$1"
+}
+D_OLD200=$(mkdate 200)
+D_150=$(mkdate 150)
+D_140=$(mkdate 140)
+D_20=$(mkdate 20)
+D_18=$(mkdate 18)
+D_2=$(mkdate 2)
+for dn in "$D_OLD200" "$D_150" "$D_140" "$D_20" "$D_18" "$D_2"; do
+    cp -a "$T/dest/$S3" "$T/dest/$dn"
+done
+
+run_ok prune "$DEST" --strategy "1:1 10:5 100:30" --dry-run
+EXPECT_STRAT=$(printf 'would delete %s\nwould delete %s' "$D_140" "$D_18")
+[ "$(cat "$OUT")" = "$EXPECT_STRAT" ] || fail "strategy dry-run listing: $(cat "$OUT")"
+[ -d "$T/dest/$D_140" ] && [ -d "$T/dest/$D_18" ] || fail "strategy dry-run deleted snapshots"
+
+run_ok prune "$DEST" --strategy "1:1 10:5 100:30"
+EXPECT_STRAT_DEL=$(printf 'deleted %s\ndeleted %s' "$D_140" "$D_18")
+[ "$(cat "$OUT")" = "$EXPECT_STRAT_DEL" ] || fail "strategy prune output: $(cat "$OUT")"
+[ ! -e "$T/dest/$D_140" ] || fail "strategy prune kept $D_140"
+[ ! -e "$T/dest/$D_18" ] || fail "strategy prune kept $D_18"
+for dn in "$D_OLD200" "$D_150" "$D_20" "$D_2" "$S3"; do
+    [ -d "$T/dest/$dn" ] || fail "strategy prune deleted kept snapshot $dn"
+done
+run_ok verify "$DEST" "$D_150"
+grep -q "snapshot $D_150: OK" "$OUT" || fail "verify after strategy prune failed: $(cat "$OUT")"
+
+run_ok prune "$DEST" --strategy "0:0"
+EXPECT_STRAT0=$(printf 'deleted %s\ndeleted %s\ndeleted %s' "$D_150" "$D_20" "$D_2")
+[ "$(cat "$OUT")" = "$EXPECT_STRAT0" ] || fail "strategy 0:0 output: $(cat "$OUT")"
+[ -d "$T/dest/$D_OLD200" ] || fail "strategy 0:0 deleted oldest"
+[ -d "$T/dest/$S3" ] || fail "strategy 0:0 deleted newest"
+[ ! -e "$T/dest/$D_150" ] && [ ! -e "$T/dest/$D_20" ] && [ ! -e "$T/dest/$D_2" ] || fail "strategy 0:0 kept middle snapshots"
+run_fail prune "$DEST" --strategy "bad"
+grep -qi 'invalid retention strategy' "$ERR" || fail "bad strategy error: $(cat "$ERR")"
+
 echo "test: OK"

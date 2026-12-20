@@ -24,7 +24,7 @@ static int usage(void)
             "  lifesaver list    <user@host:path> [snapshot]\n"
             "  lifesaver diff    <user@host:path> <snap1> <snap2>\n"
             "  lifesaver diff    <dir> <user@host:path> <snapshot>\n"
-            "  lifesaver prune   <user@host:path> --keep N [--dry-run]\n"
+            "  lifesaver prune   <user@host:path> [--keep N | --strategy STR] [--dry-run]\n"
             "  lifesaver verify  <user@host:path> <snapshot>\n");
     return 2;
 }
@@ -291,6 +291,8 @@ int main(int argc, char **argv)
         int dry_run = 0;
         int keep_set = 0;
         unsigned long keep = 0;
+        int strategy_set = 0;
+        const char *strategy = NULL;
         const char *dest_arg = NULL;
         for(int i = 2; i < argc; i++) {
             if(strcmp(argv[i], "--dry-run") == 0 ||
@@ -312,13 +314,29 @@ int main(int argc, char **argv)
                 }
                 keep_set = 1;
             }
+            else if(strcmp(argv[i], "--strategy") == 0) {
+                if(strategy_set || i + 1 >= argc)
+                    return usage();
+                strategy = argv[++i];
+                strategy_set = 1;
+            }
+            else if(strncmp(argv[i], "--strategy=", 11) == 0) {
+                if(strategy_set)
+                    return usage();
+                strategy = argv[i] + 11;
+                strategy_set = 1;
+            }
             else if(!dest_arg)
                 dest_arg = argv[i];
             else
                 return usage();
         }
-        if(!dest_arg || !keep_set)
+        if(!dest_arg || (keep_set && strategy_set))
             return usage();
+        if(!keep_set && !strategy_set) {
+            strategy = "1:1 30:7 365:30";
+            strategy_set = 1;
+        }
         struct dest d;
         if(parse_or_report(dest_arg, &d) != 0)
             return 2;
@@ -329,8 +347,13 @@ int main(int argc, char **argv)
             dest_free(&d);
             return 1;
         }
-        int rc = prune_snapshots(&r, d.path, keep, dry_run, stdout,
+        int rc;
+        if(keep_set)
+            rc = prune_snapshots(&r, d.path, keep, dry_run, stdout,
                                  err, sizeof(err));
+        else
+            rc = prune_snapshots_strategy(&r, d.path, strategy, dry_run,
+                                          stdout, err, sizeof(err));
         if(rc != 0)
             fprintf(stderr, "lifesaver: %s\n", err);
         remote_close(&r);
