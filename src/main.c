@@ -7,6 +7,7 @@
 #include "bagit.h"
 #include "diff.h"
 #include "inspect.h"
+#include "lock.h"
 #include "prune.h"
 #include "restore.h"
 #include "snapshot.h"
@@ -139,6 +140,16 @@ int main(int argc, char **argv)
         int rc = snapshot_ensure_base(r.sftp, d.path, err, sizeof(err));
         if(rc != 0)
             fprintf(stderr, "lifesaver: %s\n", err);
+        struct dest_lock lock = {0};
+        int locked = 0;
+        if(rc == 0) {
+            if(lock_acquire(&r, d.path, &lock, err, sizeof(err)) != 0) {
+                fprintf(stderr, "lifesaver: %s\n", err);
+                rc = -1;
+            }
+            else
+                locked = 1;
+        }
 
         char prev_name[512];
         int has_prev = 0;
@@ -200,6 +211,8 @@ int main(int argc, char **argv)
                     stats.hardlinked, stats.bytes);
         }
 
+        if(locked)
+            lock_release(&r, &lock);
         free(bag_path);
         free(tmp_path);
         free(prev_path);

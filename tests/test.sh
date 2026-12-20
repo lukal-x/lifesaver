@@ -444,4 +444,58 @@ EXPECT_STRAT0=$(printf 'deleted %s\ndeleted %s\ndeleted %s' "$D_150" "$D_20" "$D
 run_fail prune "$DEST" --strategy "bad"
 grep -qi 'invalid retention strategy' "$ERR" || fail "bad strategy error: $(cat "$ERR")"
 
+# --- Per-destination lock ---
+LOCKDEST="user1@127.0.0.1:$T/lockdest"
+mkdir -p "$T/lockdest"
+printf '%s' "$$" > "$T/lockdest/.lifesaver.lock"
+run_fail backup "$T/src" "$LOCKDEST"
+grep -qi 'lockfile .*exists and so does its process' "$ERR" || fail "live lock error: $(cat "$ERR")"
+[ -f "$T/lockdest/.lifesaver.lock" ] || fail "live lockfile was removed"
+[ "$(cat "$T/lockdest/.lifesaver.lock")" = "$$" ] || fail "live lockfile changed"
+rm -f "$T/lockdest/.lifesaver.lock"
+
+DEAD=$(sh -c 'echo $$')
+printf '%s' "$DEAD" > "$T/lockdest/.lifesaver.lock"
+run_ok backup "$T/src" "$LOCKDEST"
+grep -qi 'removing stale lockfile' "$ERR" || fail "stale lock not detected: $(cat "$ERR")"
+[ ! -e "$T/lockdest/.lifesaver.lock" ] || fail "lockfile left after stale recovery"
+run_ok list "$LOCKDEST"
+[ "$(wc -l < "$OUT" | tr -d ' ')" = "1" ] || fail "stale lock backup snapshot count"
+validate_bag "$T/lockdest/$(cat "$OUT")"
+
+mkdir -p "$T/locksrc"
+python3 - "$T/locksrc" <<'PY'
+import os, sys
+root = sys.argv[1]
+for i in range(500):
+    d = os.path.join(root, "d%02d" % (i % 10))
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "f%03d.txt" % i), "w") as f:
+        f.write("payload %d\n" % i)
+PY
+LOCKDEST2="user1@127.0.0.1:$T/lockdest2"
+LIFESAVER_SSH_PORT="$PORT" HOME="$T/home" \
+    SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" \
+    "$BIN" backup "$T/locksrc" "$LOCKDEST2" >"$T/bg.out" 2>"$T/bg.err" &
+BG=$!
+seen=0
+i=0
+while [ "$i" -lt 500 ]; do
+    if [ -f "$T/lockdest2/.lifesaver.lock" ]; then seen=1; break; fi
+    kill -0 "$BG" 2>/dev/null || break
+    sleep 0.02
+    i=$((i + 1))
+done
+if [ "$seen" != "1" ]; then
+    wait "$BG" || true
+    fail "did not observe lockfile during running backup: $(cat "$T/bg.err" 2>/dev/null)"
+fi
+run_fail backup "$T/locksrc" "$LOCKDEST2"
+grep -qi 'lockfile .*exists and so does its process' "$ERR" || fail "concurrent backup error: $(cat "$ERR")"
+wait "$BG" || { cat "$T/bg.out" "$T/bg.err" >&2; fail "background backup failed"; }
+[ ! -e "$T/lockdest2/.lifesaver.lock" ] || fail "lockfile left after backup"
+run_ok list "$LOCKDEST2"
+[ "$(wc -l < "$OUT" | tr -d ' ')" = "1" ] || fail "concurrent backup snapshot count"
+validate_bag "$T/lockdest2/$(cat "$OUT")"
+
 echo "test: OK"
