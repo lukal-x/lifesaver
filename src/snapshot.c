@@ -97,6 +97,7 @@ static int sftp_write_file(LIBSSH2_SFTP *sftp, const char *path,
 
 int bag_skeleton_create(LIBSSH2_SFTP *sftp, const char *bag_path,
                         const char *bagging_date, int archive,
+                        const char *encryption, const char *encryption_mode,
                         char *err, size_t errlen)
 {
     if(libssh2_sftp_mkdir(sftp, bag_path,
@@ -138,13 +139,22 @@ int bag_skeleton_create(LIBSSH2_SFTP *sftp, const char *bag_path,
     /* bagit.py's _make_tag_file() writes sorted keys, one "Key: value"
      * line each. Payload-Oxum starts at 0.0 until payload/manifests exist. */
     char info[1024];
-    snprintf(info, sizeof(info),
-             "Bag-Software-Agent: lifesaver\n"
-             "Bagging-Date: %s\n"
-             "%s"
-             "Payload-Oxum: 0.0\n",
-             bagging_date,
-             archive ? "Lifesaver-Format: archive\n" : "");
+    int off = snprintf(info, sizeof(info),
+                       "Bag-Software-Agent: lifesaver\n"
+                       "Bagging-Date: %s\n",
+                       bagging_date);
+    if(archive && off > 0 && (size_t)off < sizeof(info))
+        off += snprintf(info + off, sizeof(info) - (size_t)off,
+                        "Lifesaver-Format: archive\n");
+    if(encryption && off > 0 && (size_t)off < sizeof(info))
+        off += snprintf(info + off, sizeof(info) - (size_t)off,
+                        "Lifesaver-Encryption: %s\n", encryption);
+    if(encryption_mode && off > 0 && (size_t)off < sizeof(info))
+        off += snprintf(info + off, sizeof(info) - (size_t)off,
+                        "Lifesaver-Encryption-Mode: %s\n", encryption_mode);
+    if(off > 0 && (size_t)off < sizeof(info))
+        snprintf(info + off, sizeof(info) - (size_t)off,
+                 "Payload-Oxum: 0.0\n");
     if(sftp_write_file(sftp, info_path, info, err, errlen) != 0) {
         rc = -1;
         goto out;
@@ -199,7 +209,8 @@ int snapshot_create(struct remote *r, const char *base_path,
     }
     char date[32];
     snapshot_bagging_date(when, date, sizeof(date));
-    int rc = bag_skeleton_create(r->sftp, bag_path, date, 0, err, errlen);
+    int rc = bag_skeleton_create(r->sftp, bag_path, date, 0, NULL, NULL,
+                                 err, errlen);
     free(bag_path);
     return rc;
 }

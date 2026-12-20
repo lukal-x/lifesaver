@@ -187,13 +187,14 @@ int snapshot_files_print(struct remote *r, const char *base_path,
         set_err(err, errlen, "out of memory");
         return -1;
     }
-    int is_archive = 0;
-    if(archive_detect(r, snap_path, &is_archive, err, errlen) != 0) {
+    struct archive_meta meta;
+    if(archive_detect(r, snap_path, &meta, err, errlen) != 0) {
         free(snap_path);
         return -1;
     }
-    if(is_archive) {
-        int arc = archive_list_snapshot(r, snap_path, out, err, errlen);
+    if(meta.is_archive) {
+        int arc = archive_list_snapshot(r, snap_path, &meta, out,
+                                        err, errlen);
         free(snap_path);
         return arc;
     }

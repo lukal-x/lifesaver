@@ -23,7 +23,7 @@ static int usage(void)
 {
     fprintf(stderr,
             "usage:\n"
-            "  lifesaver backup  [--dry-run] [--archive] [--exclude PAT]... [--exclude-from FILE] [--bwlimit KB/s] <dir> <user@host:path>\n"
+            "  lifesaver backup  [--dry-run] [--archive [--encrypt-key KEY]... | --encrypt] [--exclude PAT]... [--exclude-from FILE] [--bwlimit KB/s] <dir> <user@host:path>\n"
             "  lifesaver restore <user@host:path> <snapshot> <dir>\n"
             "  lifesaver restore <user@host:path> <snapshot> <path> <dir>\n"
             "  lifesaver list    <user@host:path> [snapshot]\n"
@@ -76,6 +76,9 @@ int main(int argc, char **argv)
         const char *exclude_from_list[64];
         size_t n_exclude_from = 0;
         const char *bwlimit = NULL;
+        const char *encrypt_keys[64];
+        size_t n_encrypt_keys = 0;
+        int encrypt_flag = 0;
         for(int i = 2; i < argc; i++) {
             if(strcmp(argv[i], "--dry-run") == 0 ||
                strcmp(argv[i], "-n") == 0)
@@ -111,6 +114,25 @@ int main(int argc, char **argv)
             else if(strncmp(argv[i], "--bwlimit=", 10) == 0) {
                 bwlimit = argv[i] + 10;
             }
+            else if(strcmp(argv[i], "--encrypt") == 0) {
+                encrypt_flag = 1;
+            }
+            else if(strcmp(argv[i], "--encrypt-key") == 0 ||
+                    strcmp(argv[i], "--encrypt-to") == 0) {
+                if(i + 1 >= argc || n_encrypt_keys >= 64)
+                    return usage();
+                encrypt_keys[n_encrypt_keys++] = argv[++i];
+            }
+            else if(strncmp(argv[i], "--encrypt-key=", 14) == 0) {
+                if(n_encrypt_keys >= 64)
+                    return usage();
+                encrypt_keys[n_encrypt_keys++] = argv[i] + 14;
+            }
+            else if(strncmp(argv[i], "--encrypt-to=", 13) == 0) {
+                if(n_encrypt_keys >= 64)
+                    return usage();
+                encrypt_keys[n_encrypt_keys++] = argv[i] + 13;
+            }
             else if(!src_arg)
                 src_arg = argv[i];
             else if(!dest_arg)
@@ -123,6 +145,23 @@ int main(int argc, char **argv)
         if(bwlimit && !*bwlimit) {
             fprintf(stderr, "lifesaver: invalid --bwlimit value\n");
             return 2;
+        }
+        int want_encrypt = (n_encrypt_keys > 0) || encrypt_flag;
+        if(want_encrypt && !archive_mode) {
+            fprintf(stderr, "lifesaver: encryption requires --archive\n");
+            return 2;
+        }
+        const char *encryption_tag = NULL;
+        const char *encryption_mode = NULL;
+        int encrypt_symmetric = 0;
+        if(archive_mode && want_encrypt) {
+            encryption_tag = "gpg";
+            if(n_encrypt_keys > 0)
+                encryption_mode = "public";
+            else {
+                encryption_mode = "symmetric";
+                encrypt_symmetric = 1;
+            }
         }
         struct transfer_filters filters = {
             .exclude = exclude_list,
@@ -145,7 +184,9 @@ int main(int argc, char **argv)
             if(archive_mode) {
                 if(filters.bwlimit)
                     fprintf(stdout, "bwlimit  %s KB/s\n", filters.bwlimit);
-                fprintf(stdout, "transfer  %s\n", LIFESAVER_ARCHIVE_NAME);
+                fprintf(stdout, "transfer  %s\n",
+                        want_encrypt ? LIFESAVER_ARCHIVE_ENC_NAME
+                                     : LIFESAVER_ARCHIVE_NAME);
                 remote_close(&r);
                 dest_free(&d);
                 return 0;
@@ -239,6 +280,7 @@ int main(int argc, char **argv)
         snapshot_bagging_date(now, date, sizeof(date));
         if(rc == 0) {
             rc = bag_skeleton_create(r.sftp, tmp_path, date, archive_mode,
+                                     encryption_tag, encryption_mode,
                                      err, sizeof(err));
             if(rc != 0)
                 fprintf(stderr, "lifesaver: %s\n", err);
@@ -246,6 +288,7 @@ int main(int argc, char **argv)
 
         struct transfer_stats stats;
         memset(&stats, 0, sizeof(stats));
+        char *local_plain = NULL;
         char *local_archive = NULL;
         if(rc == 0 && archive_mode) {
             const char *tmpbase = getenv("TMPDIR");
@@ -253,21 +296,21 @@ int main(int argc, char **argv)
                 tmpbase = "/tmp";
             size_t tlen = strlen(tmpbase) +
                           strlen("/lifesaver-archive-XXXXXX") + 1;
-            local_archive = malloc(tlen);
-            if(!local_archive) {
+            local_plain = malloc(tlen);
+            if(!local_plain) {
                 fprintf(stderr, "lifesaver: out of memory\n");
                 rc = -1;
             }
             else {
-                snprintf(local_archive, tlen,
+                snprintf(local_plain, tlen,
                          "%s/lifesaver-archive-XXXXXX", tmpbase);
-                int fd = mkstemp(local_archive);
+                int fd = mkstemp(local_plain);
                 if(fd < 0) {
                     fprintf(stderr,
                             "lifesaver: cannot create temporary archive: %s\n",
                             strerror(errno));
-                    free(local_archive);
-                    local_archive = NULL;
+                    free(local_plain);
+                    local_plain = NULL;
                     rc = -1;
                 }
                 else
@@ -275,14 +318,58 @@ int main(int argc, char **argv)
             }
             unsigned long long asize = 0;
             if(rc == 0) {
-                rc = archive_create(src_arg, local_archive, &filters,
+                rc = archive_create(src_arg, local_plain, &filters,
                                     &asize, err, sizeof(err));
                 if(rc != 0)
                     fprintf(stderr, "lifesaver: %s\n", err);
             }
+            if(rc == 0 && want_encrypt) {
+                local_archive = malloc(tlen);
+                if(!local_archive) {
+                    fprintf(stderr, "lifesaver: out of memory\n");
+                    rc = -1;
+                }
+                else {
+                    snprintf(local_archive, tlen,
+                             "%s/lifesaver-archive-XXXXXX", tmpbase);
+                    int fd = mkstemp(local_archive);
+                    if(fd < 0) {
+                        fprintf(stderr,
+                                "lifesaver: cannot create temporary archive: "
+                                "%s\n", strerror(errno));
+                        free(local_archive);
+                        local_archive = NULL;
+                        rc = -1;
+                    }
+                    else
+                        close(fd);
+                }
+                if(rc == 0) {
+                    rc = archive_encrypt_file(local_plain, local_archive,
+                                              encrypt_keys, n_encrypt_keys,
+                                              encrypt_symmetric,
+                                              err, sizeof(err));
+                    if(rc != 0)
+                        fprintf(stderr, "lifesaver: %s\n", err);
+                }
+                unlink(local_plain);
+                free(local_plain);
+                local_plain = NULL;
+                if(rc == 0) {
+                    struct stat ast;
+                    if(stat(local_archive, &ast) != 0)
+                        asize = 0;
+                    else
+                        asize = (unsigned long long)ast.st_size;
+                }
+            }
+            else if(rc == 0) {
+                local_archive = local_plain;
+                local_plain = NULL;
+            }
             if(rc == 0) {
                 rc = archive_upload(&r, local_archive, tmp_path,
-                                    err, sizeof(err));
+                                    want_encrypt, err, sizeof(err));
                 if(rc != 0)
                     fprintf(stderr, "lifesaver: %s\n", err);
             }
@@ -326,6 +413,10 @@ int main(int argc, char **argv)
 
         if(locked)
             lock_release(&r, &lock);
+        if(local_plain) {
+            unlink(local_plain);
+            free(local_plain);
+        }
         if(local_archive) {
             unlink(local_archive);
             free(local_archive);

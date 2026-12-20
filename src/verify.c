@@ -12,6 +12,7 @@
  * hashing with OpenSSL EVP_sha256. */
 
 #include "verify.h"
+#include "archive.h"
 #include "snapshot.h"
 
 #include <ctype.h>
@@ -724,6 +725,11 @@ static int verify_impl(struct vctx *c, FILE *out)
         }
     }
 
+    if(!fatal && c->failures == 0) {
+        char aerr[256];
+        if(archive_verify_encrypted(c->r, bag_path, aerr, sizeof(aerr)) != 0)
+            v_failf(c, "archive verification failed: %s", aerr);
+    }
     if(!fatal && c->failures == 0) {
         fprintf(out, "snapshot %s: OK (%lu files, %llu bytes)\n",
                 c->snapshot_name, (unsigned long)payload.count, total_bytes);

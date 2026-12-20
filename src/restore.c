@@ -276,15 +276,16 @@ int restore_snapshot(struct remote *r, const char *base_path,
         set_err(err, errlen, "out of memory");
         return -1;
     }
-    int is_archive = 0;
-    if(archive_detect(r, snap_path, &is_archive, err, errlen) != 0) {
+    struct archive_meta meta;
+    if(archive_detect(r, snap_path, &meta, err, errlen) != 0) {
         free(snap_path);
         return -1;
     }
-    if(is_archive) {
+    if(meta.is_archive) {
         int arc = ensure_local_dir(local_dir, err, errlen);
         if(arc == 0)
-            arc = archive_restore_whole(r, snap_path, local_dir, err, errlen);
+            arc = archive_restore_whole(r, snap_path, &meta, local_dir,
+                                        err, errlen);
         free(snap_path);
         return arc;
     }
@@ -402,16 +403,16 @@ int restore_snapshot_path(struct remote *r, const char *base_path,
         set_err(err, errlen, "out of memory");
         return -1;
     }
-    int is_archive = 0;
-    if(archive_detect(r, snap_path, &is_archive, err, errlen) != 0) {
+    struct archive_meta meta;
+    if(archive_detect(r, snap_path, &meta, err, errlen) != 0) {
         free(rel);
         free(snap_path);
         return -1;
     }
-    if(is_archive) {
+    if(meta.is_archive) {
         int arc = ensure_local_dir(local_dir, err, errlen);
         if(arc == 0)
-            arc = archive_restore_path(r, snap_path, rel, local_dir,
+            arc = archive_restore_path(r, snap_path, &meta, rel, local_dir,
                                        err, errlen);
         free(rel);
         free(snap_path);

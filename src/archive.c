@@ -1,17 +1,19 @@
 #define _POSIX_C_SOURCE 200809L
 
-/* Archive bags: data/ holds one tar.zst of the source tree.
+/* Archive bags: data/ holds one tar.zst (optionally gpg-encrypted) of the
+ * source tree.
  * from the reference: ../lifesaver-references/duplicity/README.md (tar-format
- * volumes compressed with zstd, list/restore operations) and
- * ../lifesaver-references/duplicity/src/dup_tarfile.py (tar archive wrapper).
- * my inference: local tar --zstd creation/upload plus SFTP download and
- * extraction via tar for restore/list. */
+ * zstd volumes, GPG/native encryption), src/dup_tarfile.py (tar wrapper),
+ * src/gpg.py (GPGWriteFile/--encrypt/--symmetric, .gpg suffix), and
+ * src/file_naming.py (.zst.gpg suffix).
+ * my inference: local tar/gpg subprocesses plus SFTP upload/download. */
 
 #include "archive.h"
 #include "snapshot.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,36 +38,70 @@ static char *path_join(const char *a, const char *b)
     return snapshot_path_join(a, b);
 }
 
-static int run_capture(char *const argv[], char **out, int *exit_status,
-                       char *err, size_t errlen)
+static int run_capture_input(char *const argv[], const char *input,
+                             size_t input_len, char **out, int *exit_status,
+                             char *err, size_t errlen)
 {
-    int fds[2];
-    if(pipe(fds) != 0) {
+    int outpipe[2];
+    int inpipe[2] = {-1, -1};
+    if(pipe(outpipe) != 0) {
+        set_err(err, errlen, "cannot create pipe: %s", strerror(errno));
+        return -1;
+    }
+    if(input && pipe(inpipe) != 0) {
+        close(outpipe[0]);
+        close(outpipe[1]);
         set_err(err, errlen, "cannot create pipe: %s", strerror(errno));
         return -1;
     }
     pid_t pid = fork();
     if(pid < 0) {
-        close(fds[0]);
-        close(fds[1]);
+        if(input) {
+            close(inpipe[0]);
+            close(inpipe[1]);
+        }
+        close(outpipe[0]);
+        close(outpipe[1]);
         set_err(err, errlen, "cannot fork: %s", strerror(errno));
         return -1;
     }
     if(pid == 0) {
-        close(fds[0]);
-        if(dup2(fds[1], STDOUT_FILENO) < 0 ||
-           dup2(fds[1], STDERR_FILENO) < 0)
+        close(outpipe[0]);
+        if(input) {
+            close(inpipe[1]);
+            if(dup2(inpipe[0], STDIN_FILENO) < 0)
+                _exit(127);
+            if(inpipe[0] > STDERR_FILENO)
+                close(inpipe[0]);
+        }
+        if(dup2(outpipe[1], STDOUT_FILENO) < 0 ||
+           dup2(outpipe[1], STDERR_FILENO) < 0)
             _exit(127);
-        if(fds[1] > STDERR_FILENO)
-            close(fds[1]);
+        if(outpipe[1] > STDERR_FILENO)
+            close(outpipe[1]);
         execvp(argv[0], argv);
         _exit(127);
     }
-    close(fds[1]);
+    close(outpipe[1]);
+    if(input) {
+        close(inpipe[0]);
+        size_t off = 0;
+        while(off < input_len) {
+            ssize_t n = write(inpipe[1], input + off, input_len - off);
+            if(n < 0) {
+                if(errno == EINTR)
+                    continue;
+                break;
+            }
+            off += (size_t)n;
+        }
+        close(inpipe[1]);
+    }
+
     size_t cap = 4096, len = 0;
     char *buf = malloc(cap);
     if(!buf) {
-        close(fds[0]);
+        close(outpipe[0]);
         waitpid(pid, NULL, 0);
         set_err(err, errlen, "out of memory");
         return -1;
@@ -76,7 +112,7 @@ static int run_capture(char *const argv[], char **out, int *exit_status,
             char *nb = realloc(buf, ncap);
             if(!nb) {
                 free(buf);
-                close(fds[0]);
+                close(outpipe[0]);
                 waitpid(pid, NULL, 0);
                 set_err(err, errlen, "out of memory");
                 return -1;
@@ -84,14 +120,14 @@ static int run_capture(char *const argv[], char **out, int *exit_status,
             buf = nb;
             cap = ncap;
         }
-        ssize_t n = read(fds[0], buf + len, cap - len - 1);
+        ssize_t n = read(outpipe[0], buf + len, cap - len - 1);
         if(n < 0) {
             if(errno == EINTR)
                 continue;
             set_err(err, errlen, "cannot read command output: %s",
                     strerror(errno));
             free(buf);
-            close(fds[0]);
+            close(outpipe[0]);
             waitpid(pid, NULL, 0);
             return -1;
         }
@@ -99,7 +135,7 @@ static int run_capture(char *const argv[], char **out, int *exit_status,
             break;
         len += (size_t)n;
     }
-    close(fds[0]);
+    close(outpipe[0]);
     buf[len] = '\0';
     int status = 0;
     while(waitpid(pid, &status, 0) < 0 && errno == EINTR)
@@ -112,6 +148,12 @@ static int run_capture(char *const argv[], char **out, int *exit_status,
         *exit_status = 1;
     *out = buf;
     return 0;
+}
+
+static int run_capture(char *const argv[], char **out, int *exit_status,
+                       char *err, size_t errlen)
+{
+    return run_capture_input(argv, NULL, 0, out, exit_status, err, errlen);
 }
 
 static void tail_error(char *err, size_t errlen, const char *what,
@@ -335,11 +377,149 @@ fail:
     return -1;
 }
 
-int archive_upload(struct remote *r, const char *local_path,
-                   const char *bag_path, char *err, size_t errlen)
+int archive_encrypt_file(const char *in_path, const char *out_path,
+                         const char *const *recipients,
+                         size_t recipient_count, int symmetric,
+                         char *err, size_t errlen)
 {
-    char *remote_path = path_join(bag_path, "data/" LIFESAVER_ARCHIVE_NAME);
+    char *argv[200];
+    int ac = 0;
+    argv[ac++] = "gpg";
+    argv[ac++] = "--batch";
+    argv[ac++] = "--yes";
+    argv[ac++] = "--no-tty";
+    argv[ac++] = "--compress-algo=none";
+    argv[ac++] = "--force-mdc";
+    const char *pass = getenv("PASSPHRASE");
+    const char *input = NULL;
+    char *pass_input = NULL;
+    if(recipient_count > 0) {
+        argv[ac++] = "--trust-model";
+        argv[ac++] = "always";
+        argv[ac++] = "--output";
+        argv[ac++] = (char *)out_path;
+        argv[ac++] = "--encrypt";
+        for(size_t i = 0; i < recipient_count && ac < 190; i++) {
+            argv[ac++] = "--recipient";
+            argv[ac++] = (char *)recipients[i];
+        }
+    }
+    else if(symmetric) {
+        if(!pass) {
+            set_err(err, errlen,
+                    "PASSPHRASE environment variable required for "
+                    "symmetric encryption");
+            return -1;
+        }
+        argv[ac++] = "--pinentry-mode";
+        argv[ac++] = "loopback";
+        argv[ac++] = "--passphrase-fd";
+        argv[ac++] = "0";
+        argv[ac++] = "--output";
+        argv[ac++] = (char *)out_path;
+        argv[ac++] = "--symmetric";
+        size_t plen = strlen(pass) + 1;
+        pass_input = malloc(plen + 1);
+        if(!pass_input) {
+            set_err(err, errlen, "out of memory");
+            return -1;
+        }
+        snprintf(pass_input, plen + 1, "%s\n", pass);
+        input = pass_input;
+    }
+    else {
+        set_err(err, errlen, "encryption requested without recipients");
+        return -1;
+    }
+    argv[ac++] = (char *)in_path;
+    argv[ac] = NULL;
+
+    char *out = NULL;
+    int status = 0;
+    int rc = run_capture_input(argv, input, input ? strlen(input) : 0,
+                               &out, &status, err, errlen);
+    free(pass_input);
+    if(rc != 0)
+        return -1;
+    if(status != 0) {
+        tail_error(err, errlen, "gpg encrypt", out);
+        free(out);
+        unlink(out_path);
+        return -1;
+    }
+    free(out);
+    return 0;
+}
+
+static int gpg_decrypt_file(const char *in_path, const char *out_path,
+                            int symmetric, char *err, size_t errlen)
+{
+    char *argv[40];
+    int ac = 0;
+    argv[ac++] = "gpg";
+    argv[ac++] = "--batch";
+    argv[ac++] = "--yes";
+    argv[ac++] = "--no-tty";
+    argv[ac++] = "--quiet";
+    const char *pass = getenv("PASSPHRASE");
+    char *pass_input = NULL;
+    if(symmetric) {
+        if(!pass) {
+            set_err(err, errlen,
+                    "PASSPHRASE environment variable required to decrypt "
+                    "symmetric archive");
+            return -1;
+        }
+        argv[ac++] = "--pinentry-mode";
+        argv[ac++] = "loopback";
+        argv[ac++] = "--passphrase-fd";
+        argv[ac++] = "0";
+        size_t plen = strlen(pass) + 1;
+        pass_input = malloc(plen + 1);
+        if(!pass_input) {
+            set_err(err, errlen, "out of memory");
+            return -1;
+        }
+        snprintf(pass_input, plen + 1, "%s\n", pass);
+    }
+    argv[ac++] = "--output";
+    argv[ac++] = (char *)out_path;
+    argv[ac++] = "--decrypt";
+    argv[ac++] = (char *)in_path;
+    argv[ac] = NULL;
+
+    char *out = NULL;
+    int status = 0;
+    int rc = run_capture_input(argv, pass_input,
+                               pass_input ? strlen(pass_input) : 0,
+                               &out, &status, err, errlen);
+    free(pass_input);
+    if(rc != 0)
+        return -1;
+    if(status != 0) {
+        tail_error(err, errlen, "gpg decrypt", out);
+        free(out);
+        unlink(out_path);
+        return -1;
+    }
+    free(out);
+    return 0;
+}
+
+int archive_upload(struct remote *r, const char *local_path,
+                   const char *bag_path, int encrypted,
+                   char *err, size_t errlen)
+{
+    const char *name = encrypted ? LIFESAVER_ARCHIVE_ENC_NAME
+                                 : LIFESAVER_ARCHIVE_NAME;
+    char *remote_path = path_join(bag_path, "data/");
     if(!remote_path) {
+        set_err(err, errlen, "out of memory");
+        return -1;
+    }
+    char *full = path_join(remote_path, name);
+    free(remote_path);
+    if(!full) {
         set_err(err, errlen, "out of memory");
         return -1;
     }
@@ -347,19 +527,19 @@ int archive_upload(struct remote *r, const char *local_path,
     if(!fp) {
         set_err(err, errlen, "cannot open %s: %s", local_path,
                 strerror(errno));
-        free(remote_path);
+        free(full);
         return -1;
     }
     LIBSSH2_SFTP_HANDLE *h = libssh2_sftp_open(
-        r->sftp, remote_path,
+        r->sftp, full,
         LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC,
         LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR |
         LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH);
     if(!h) {
         set_err(err, errlen, "cannot create %s: SFTP error %lu",
-                remote_path, libssh2_sftp_last_error(r->sftp));
+                full, libssh2_sftp_last_error(r->sftp));
         fclose(fp);
-        free(remote_path);
+        free(full);
         return -1;
     }
     char buf[32768];
@@ -371,7 +551,7 @@ int archive_upload(struct remote *r, const char *local_path,
             ssize_t n = libssh2_sftp_write(h, buf + off, nread - off);
             if(n <= 0) {
                 set_err(err, errlen, "cannot write %s: SFTP error %ld",
-                        remote_path, (long)n);
+                        full, (long)n);
                 rc = -1;
                 break;
             }
@@ -389,17 +569,17 @@ int archive_upload(struct remote *r, const char *local_path,
     int close_rc = libssh2_sftp_close(h);
     if(rc == 0 && close_rc) {
         set_err(err, errlen, "cannot close %s: SFTP error %lu",
-                remote_path, libssh2_sftp_last_error(r->sftp));
+                full, libssh2_sftp_last_error(r->sftp));
         rc = -1;
     }
-    free(remote_path);
+    free(full);
     return rc;
 }
 
-int archive_detect(struct remote *r, const char *bag_path, int *is_archive,
-                   char *err, size_t errlen)
+int archive_detect(struct remote *r, const char *bag_path,
+                   struct archive_meta *meta, char *err, size_t errlen)
 {
-    *is_archive = 0;
+    memset(meta, 0, sizeof(*meta));
     char *info = path_join(bag_path, "bag-info.txt");
     if(!info) {
         set_err(err, errlen, "out of memory");
@@ -434,7 +614,27 @@ int archive_detect(struct remote *r, const char *bag_path, int *is_archive,
             while(end > v && isspace((unsigned char)end[-1]))
                 *--end = '\0';
             if(strcmp(v, "archive") == 0)
-                *is_archive = 1;
+                meta->is_archive = 1;
+        }
+        else if(strncmp(line, "Lifesaver-Encryption:", 21) == 0) {
+            char *v = line + 21;
+            while(*v && isspace((unsigned char)*v))
+                v++;
+            char *end = v + strlen(v);
+            while(end > v && isspace((unsigned char)end[-1]))
+                *--end = '\0';
+            if(strcmp(v, "gpg") == 0)
+                meta->encrypted = 1;
+        }
+        else if(strncmp(line, "Lifesaver-Encryption-Mode:", 26) == 0) {
+            char *v = line + 26;
+            while(*v && isspace((unsigned char)*v))
+                v++;
+            char *end = v + strlen(v);
+            while(end > v && isspace((unsigned char)end[-1]))
+                *--end = '\0';
+            if(strcmp(v, "symmetric") == 0)
+                meta->symmetric = 1;
         }
         if(!nl)
             break;
@@ -444,30 +644,64 @@ int archive_detect(struct remote *r, const char *bag_path, int *is_archive,
     return 0;
 }
 
-int archive_list_snapshot(struct remote *r, const char *bag_path, FILE *out,
-                          char *err, size_t errlen)
+static int fetch_archive_plain(struct remote *r, const char *bag_path,
+                               const struct archive_meta *meta,
+                               char **tmp_out, char *err, size_t errlen)
 {
-    char *tmp = NULL;
-    if(make_temp_file(&tmp, err, errlen) != 0)
+    char *raw = NULL;
+    if(make_temp_file(&raw, err, errlen) != 0)
         return -1;
-    char *remote = path_join(bag_path, "data/" LIFESAVER_ARCHIVE_NAME);
+    const char *name = meta->encrypted ? LIFESAVER_ARCHIVE_ENC_NAME
+                                       : LIFESAVER_ARCHIVE_NAME;
+    char *data_dir = path_join(bag_path, "data/");
+    char *remote = data_dir ? path_join(data_dir, name) : NULL;
+    free(data_dir);
     if(!remote) {
-        unlink(tmp);
-        free(tmp);
+        unlink(raw);
+        free(raw);
         set_err(err, errlen, "out of memory");
         return -1;
     }
-    int rc = remote_download(r, remote, tmp, err, errlen);
+    int rc = remote_download(r, remote, raw, err, errlen);
     free(remote);
     if(rc != 0) {
-        unlink(tmp);
-        free(tmp);
+        unlink(raw);
+        free(raw);
         return -1;
     }
+    if(!meta->encrypted) {
+        *tmp_out = raw;
+        return 0;
+    }
+    char *plain = NULL;
+    if(make_temp_file(&plain, err, errlen) != 0) {
+        unlink(raw);
+        free(raw);
+        return -1;
+    }
+    rc = gpg_decrypt_file(raw, plain, meta->symmetric, err, errlen);
+    unlink(raw);
+    free(raw);
+    if(rc != 0) {
+        unlink(plain);
+        free(plain);
+        return -1;
+    }
+    *tmp_out = plain;
+    return 0;
+}
+
+int archive_list_snapshot(struct remote *r, const char *bag_path,
+                          const struct archive_meta *meta, FILE *out,
+                          char *err, size_t errlen)
+{
+    char *tmp = NULL;
+    if(fetch_archive_plain(r, bag_path, meta, &tmp, err, errlen) != 0)
+        return -1;
     char *argv[] = {"tar", "--zstd", "-tf", tmp, NULL};
     char *outbuf = NULL;
     int status = 0;
-    rc = run_capture(argv, &outbuf, &status, err, errlen);
+    int rc = run_capture(argv, &outbuf, &status, err, errlen);
     unlink(tmp);
     free(tmp);
     if(rc != 0)
@@ -539,36 +773,12 @@ int archive_list_snapshot(struct remote *r, const char *bag_path, FILE *out,
     return 0;
 }
 
-static int download_archive_to_temp(struct remote *r, const char *bag_path,
-                                    char **tmp_out,
-                                    char *err, size_t errlen)
-{
-    char *tmp = NULL;
-    if(make_temp_file(&tmp, err, errlen) != 0)
-        return -1;
-    char *remote = path_join(bag_path, "data/" LIFESAVER_ARCHIVE_NAME);
-    if(!remote) {
-        unlink(tmp);
-        free(tmp);
-        set_err(err, errlen, "out of memory");
-        return -1;
-    }
-    int rc = remote_download(r, remote, tmp, err, errlen);
-    free(remote);
-    if(rc != 0) {
-        unlink(tmp);
-        free(tmp);
-        return -1;
-    }
-    *tmp_out = tmp;
-    return 0;
-}
-
 int archive_restore_whole(struct remote *r, const char *bag_path,
+                          const struct archive_meta *meta,
                           const char *local_dir, char *err, size_t errlen)
 {
     char *tmp = NULL;
-    if(download_archive_to_temp(r, bag_path, &tmp, err, errlen) != 0)
+    if(fetch_archive_plain(r, bag_path, meta, &tmp, err, errlen) != 0)
         return -1;
     char *argv[] = {"tar", "--zstd", "-xpf", tmp, "--no-same-owner",
                     "-C", (char *)local_dir, NULL};
@@ -589,11 +799,12 @@ int archive_restore_whole(struct remote *r, const char *bag_path,
 }
 
 int archive_restore_path(struct remote *r, const char *bag_path,
+                         const struct archive_meta *meta,
                          const char *rel_path, const char *local_dir,
                          char *err, size_t errlen)
 {
     char *tmp = NULL;
-    if(download_archive_to_temp(r, bag_path, &tmp, err, errlen) != 0)
+    if(fetch_archive_plain(r, bag_path, meta, &tmp, err, errlen) != 0)
         return -1;
     size_t mlen = strlen("./") + strlen(rel_path) + 1;
     char *member = malloc(mlen);
@@ -623,5 +834,33 @@ int archive_restore_path(struct remote *r, const char *bag_path,
     }
     free(out);
     free(member);
+    return 0;
+}
+
+int archive_verify_encrypted(struct remote *r, const char *bag_path,
+                             char *err, size_t errlen)
+{
+    struct archive_meta meta;
+    if(archive_detect(r, bag_path, &meta, err, errlen) != 0)
+        return -1;
+    if(!meta.is_archive || !meta.encrypted)
+        return 0;
+    char *tmp = NULL;
+    if(fetch_archive_plain(r, bag_path, &meta, &tmp, err, errlen) != 0)
+        return -1;
+    char *argv[] = {"tar", "--zstd", "-tf", tmp, NULL};
+    char *out = NULL;
+    int status = 0;
+    int rc = run_capture(argv, &out, &status, err, errlen);
+    unlink(tmp);
+    free(tmp);
+    if(rc != 0)
+        return -1;
+    if(status != 0) {
+        tail_error(err, errlen, "tar list", out);
+        free(out);
+        return -1;
+    }
+    free(out);
     return 0;
 }

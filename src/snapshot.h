@@ -15,6 +15,7 @@ char *snapshot_path_join(const char *base_path, const char *name);
  * SFTP. Returns 0 on success, -1 on error (err filled). */
 int bag_skeleton_create(LIBSSH2_SFTP *sftp, const char *bag_path,
                         const char *bagging_date, int archive,
+                        const char *encryption, const char *encryption_mode,
                         char *err, size_t errlen);
 /* Create the dated snapshot directory under base_path on the remote and
  * initialize it as a BagIt bag skeleton. Returns 0 on success, -1 on error. */

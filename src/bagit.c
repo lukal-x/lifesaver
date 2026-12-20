@@ -229,7 +229,9 @@ static int mirror_tree(struct remote *r, const char *remote_dir,
         }
         else {
             const char *target = src;
-            if(archive_local && strcmp(name, "archive.tar.zst") == 0)
+            if(archive_local &&
+               (strcmp(name, "archive.tar.zst") == 0 ||
+                strcmp(name, "archive.tar.zst.gpg") == 0))
                 target = archive_local;
             if(symlink(target, dst) != 0) {
                 set_err(err, errlen, "cannot symlink %s: %s",

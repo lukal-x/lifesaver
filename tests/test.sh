@@ -720,4 +720,69 @@ run_ok restore "$ARCDEST" "$ARCSNAP" "sub" "$T/out/arcdir"
 
 run_fail restore "$ARCDEST" "$ARCSNAP" "nope.txt" "$T/out/arcmissing"
 
+# --- Optional archive encryption (gpg public-key and symmetric) ---
+command -v gpg >/dev/null 2>&1 || fail "gpg not found for encryption tests"
+mkdir -p "$T/gnupg"
+chmod 700 "$T/gnupg"
+GNUPGHOME="$T/gnupg" gpg --batch --pinentry-mode loopback --passphrase '' \
+    --quick-generate-key 'lifesaver test <test@example.com>' default default never \
+    >/dev/null 2>&1
+KEYID=$(GNUPGHOME="$T/gnupg" gpg --batch --with-colons --list-keys | \
+    awk -F: '/^fpr:/{print $10; exit}')
+[ -n "$KEYID" ] || fail "gpg key generation failed"
+mkdir -p "$T/encsrc/sub"
+printf 'secret a\n' > "$T/encsrc/a.txt"
+printf 'secret b\n' > "$T/encsrc/sub/b.txt"
+ln -s a.txt "$T/encsrc/link.txt"
+ENCDEST="user1@127.0.0.1:$T/encdest"
+export GNUPGHOME="$T/gnupg"
+run_ok backup --archive --encrypt-key "$KEYID" "$T/encsrc" "$ENCDEST"
+run_ok list "$ENCDEST"
+ENCSNAP=$(cat "$OUT")
+ENCDIR="$T/encdest/$ENCSNAP"
+[ -f "$ENCDIR/data/archive.tar.zst.gpg" ] || fail "encrypted archive file missing"
+[ ! -e "$ENCDIR/data/archive.tar.zst" ] || fail "plaintext archive uploaded"
+grep -q '^Lifesaver-Encryption: gpg$' "$ENCDIR/bag-info.txt" || fail "encryption marker missing"
+grep -q '^Lifesaver-Encryption-Mode: public$' "$ENCDIR/bag-info.txt" || fail "public mode marker missing"
+validate_bag "$ENCDIR"
+run_ok verify "$ENCDEST" "$ENCSNAP"
+grep -q "snapshot $ENCSNAP: OK" "$OUT" || fail "encrypted archive verify failed: $(cat "$OUT")"
+gpg --batch --yes --no-tty --quiet --output "$T/dec.tar.zst" \
+    --decrypt "$ENCDIR/data/archive.tar.zst.gpg" >/dev/null 2>&1
+tar --zstd -tf "$T/dec.tar.zst" | grep -q 'a.txt' || fail "gpg decrypt/tar check failed"
+
+run_ok list "$ENCDEST" "$ENCSNAP"
+EXPECT_ENC=$(printf '%s\n%s\n%s' 'a.txt' 'link.txt' 'sub/b.txt')
+[ "$(cat "$OUT")" = "$EXPECT_ENC" ] || fail "encrypted archive listing: $(cat "$OUT")"
+run_ok restore "$ENCDEST" "$ENCSNAP" "$T/out/encwhole"
+[ "$(cat "$T/out/encwhole/a.txt")" = "secret a" ] || fail "encrypted whole restore a.txt"
+[ "$(cat "$T/out/encwhole/sub/b.txt")" = "secret b" ] || fail "encrypted whole restore sub/b.txt"
+[ -L "$T/out/encwhole/link.txt" ] || fail "encrypted whole restore symlink"
+run_ok restore "$ENCDEST" "$ENCSNAP" "sub/b.txt" "$T/out/encmember"
+[ "$(cat "$T/out/encmember/sub/b.txt")" = "secret b" ] || fail "encrypted member restore"
+[ ! -e "$T/out/encmember/a.txt" ] || fail "encrypted member restore copied sibling"
+
+cp -a "$ENCDIR" "$T/encdest/2999-01-01_000000"
+printf 'X' >> "$T/encdest/2999-01-01_000000/data/archive.tar.zst.gpg"
+run_fail verify "$ENCDEST" "2999-01-01_000000"
+grep -qi 'checksum mismatch' "$ERR" || fail "tampered encrypted verify: $(cat "$ERR")"
+
+SYMDEST="user1@127.0.0.1:$T/symdest"
+export PASSPHRASE="lifesaver-pass"
+run_ok backup --archive --encrypt "$T/encsrc" "$SYMDEST"
+run_ok list "$SYMDEST"
+SYMSNAP=$(cat "$OUT")
+grep -q '^Lifesaver-Encryption-Mode: symmetric$' "$T/symdest/$SYMSNAP/bag-info.txt" || fail "symmetric mode marker missing"
+run_ok verify "$SYMDEST" "$SYMSNAP"
+grep -q "snapshot $SYMSNAP: OK" "$OUT" || fail "symmetric verify failed: $(cat "$OUT")"
+run_ok list "$SYMDEST" "$SYMSNAP"
+[ "$(cat "$OUT")" = "$EXPECT_ENC" ] || fail "symmetric archive listing: $(cat "$OUT")"
+export PASSPHRASE="wrong-secret"
+run_fail restore "$SYMDEST" "$SYMSNAP" "$T/out/symbad"
+export PASSPHRASE="lifesaver-pass"
+run_ok restore "$SYMDEST" "$SYMSNAP" "a.txt" "$T/out/symsingle"
+[ "$(cat "$T/out/symsingle/a.txt")" = "secret a" ] || fail "symmetric member restore"
+unset PASSPHRASE
+unset GNUPGHOME
+
 echo "test: OK"
