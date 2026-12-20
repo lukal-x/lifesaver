@@ -25,7 +25,7 @@ $(LIBRSYNC_A):
 		-DBUILD_SHARED_LIBS=OFF -DBUILD_RDIFF=OFF
 	cmake --build $(LIBRSYNC) --parallel
 
-$(BIN): $(SRCS) src/ssh.h $(LIBSSH2_A) $(LIBRSYNC_A)
+$(BIN): $(SRCS) $(wildcard src/*.h) $(LIBSSH2_A) $(LIBRSYNC_A)
 	$(CC) $(CFLAGS) $(PYINC) -Ivendor/libssh2/include -Ivendor/librsync/src \
 		-o $@ $(SRCS) \
 		$(LIBSSH2_A) $(LIBRSYNC_A) \

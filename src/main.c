@@ -1,6 +1,8 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
+#include "snapshot.h"
 #include "ssh.h"
 
 static int usage(void)
@@ -43,6 +45,17 @@ int main(int argc, char **argv)
             dest_free(&d);
             return 1;
         }
+        time_t now = time(NULL);
+        char name[64];
+        snapshot_name(now, name, sizeof(name));
+        if(snapshot_create(&r, d.path, name, now, err, sizeof(err)) != 0) {
+            fprintf(stderr, "lifesaver: %s\n", err);
+            remote_close(&r);
+            dest_free(&d);
+            return 1;
+        }
+        fprintf(stderr, "lifesaver: created snapshot bag %s/%s\n",
+                d.path, name);
         remote_close(&r);
         dest_free(&d);
         fprintf(stderr, "lifesaver: backup not implemented yet\n");
